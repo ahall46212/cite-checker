@@ -559,15 +559,29 @@ const CC = (() => {
   // Text export: each page ends with its stamp alone on a line, e.g. "ER-223".
   // What record set does a file hold? "2RT.pdf", "1 ACT.pdf", "Reporter's Transcript Vol 2.pdf", "Palomares ER.pdf"
   function recFromName(name) {
-    const n = name.replace(/_/g, ' ').replace(/\.(pdf|txt)$/i, '');
-    const m = n.match(/(?:^|[^A-Za-z0-9])(?:(\d{1,2})\s*[- ]?\s*)?(SER|FER|ER|ART|ACT|RT|CT)(?![A-Za-z])/);
-    if (m) return { rec: m[2], vol: m[1] || (n.match(/vol(?:ume)?\.?\s*(\d{1,2})/i) || [])[1] || null };
+    const n = name.replace(/_/g, ' ').replace(/[’‘]/g, "'").replace(/\.(pdf|txt)$/i, '').replace(/\bR\.T\.?(?=\W|$)/g, 'RT').replace(/\bC\.T\.?(?=\W|$)/g, 'CT');
+    const bare = n.replace(/\d+\s*(?:-|–|to|through|&|and)\s*\d+\s*(?=A?[RC]Ts?\b)/, ' ');
+    const range = /\d\s*(?:-|–|to|through|&|and)\s*\d{1,2}\s*A?[RC]Ts?\b/i.test(n) || /vols?(?:umes?)?\.?\s*\d{1,2}\s*(?:-|–|to|through|&|and)\s*\d/i.test(n);
+    const said = (n.match(/vol(?:ume)?\.?\s*(\d{1,2})\b/i) || [])[1] || null;
+    const vol = v => range ? null : v ? String(+v) : said ? String(+said) : null;
+    let m = bare.match(/(?:^|[^A-Za-z0-9])(?:(?<![\d-])(\d{1,2})\s*-?\s*)?(SER|FER|ER|ART|ACT|RT|CT)s?(?![A-Za-z])/);
+    if (m) return { rec: m[2], vol: vol(/^[^A-Za-z]*\d{4}-\d\d-\d\d/.test(n) ? null : m[1]) };
+    // "SmithRT", "CombinedRT", and lower-case "rt" standing alone
+    m = n.match(/[a-z](RT|CT|ART|ACT)s?(?![A-Za-z])/) || n.match(/(?:^|[^A-Za-z])(rt|art|act|ct)s?(?=$|[\s\d-])/);
+    if (m && !(/^(?:art|act|ct)$/.test(m[1]) && n.trim().toLowerCase() !== m[1])) return { rec: m[1].toUpperCase(), vol: vol(null) };
     const aug = /augment/i.test(n);
-    const vol = (n.match(/vol(?:ume)?\.?\s*(\d{1,2})/i) || [])[1] || null;
-    if (/reporter'?s?\s+transcript/i.test(n)) return { rec: aug ? 'ART' : 'RT', vol };
-    if (/clerk'?s?\s+transcript/i.test(n)) return { rec: aug ? 'ACT' : 'CT', vol };
-    if (/supplemental\s+excerpts/i.test(n)) return { rec: 'SER', vol };
-    if (/excerpts?\s+of\s+record/i.test(n)) return { rec: 'ER', vol };
+    if (/reporter'?s?'?\s+transcript/i.test(n)) return { rec: aug ? 'ART' : 'RT', vol: vol(null) };
+    if (/clerk'?s?'?\s+transcript/i.test(n)) return { rec: aug ? 'ACT' : 'CT', vol: vol(null) };
+    if (/supplemental\s+excerpts/i.test(n)) return { rec: 'SER', vol: vol(null) };
+    if (/excerpts?\s+of\s+(?:the\s+)?record/i.test(n)) return { rec: 'ER', vol: vol(null) };
+    return null;
+  }
+  // The name says nothing: look for the title on the first pages.
+  function recFromText(pageData) {
+    const t = pageData.slice(0, 4).map(p => p.raw).join('\n').replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
+    const aug = /AUGMENTED/.test(t) || /Augmented (?:Reporter|Clerk)/.test(t);
+    if (/REPORTER'?S'? TRANSCRIPT|Reporter'?s'? Transcript (?:on Appeal|of)/.test(t)) return { rec: aug ? 'ART' : 'RT', vol: null };
+    if (/CLERK'?S'? TRANSCRIPT|Clerk'?s'? Transcript on Appeal/.test(t)) return { rec: aug ? 'ACT' : 'CT', vol: null };
     return null;
   }
   function parseRecordText(name, text) {
@@ -584,51 +598,55 @@ const CC = (() => {
   }
   const STAMP_ANY = /(?:^|\n)\s*(?:\d{1,2}-)?(SER|FER|ER)-\d+\s*(?:\n|$)/;
   // PDF: pageData = [{raw, items:[{s,e,...}], index}] from pdf.js; ER number read from each page's stamp.
-  function parseRecordPdf(name, pageData) {
-    const nm = recFromName(name) || {};
+  // set: what the person told the panel about this file, { rec, off } (off: printed number minus PDF page)
+  function parseRecordPdf(name, pageData, set) {
+    set = set || {};
+    const nm = recFromName(name) || recFromText(pageData) || {};
+    if (set.rec) { if (set.rec !== nm.rec) nm.vol = null; nm.rec = set.rec; }
     // ER-style stamps ("ER-223") if the file has them, otherwise the transcript's printed page numbers
     const stamped = pageData.filter(p => /(?:^|[^\w-])(?:\d{1,2}-)?(?:SER|FER|ER)-\d{1,5}\b/.test(p.raw)).length;
-    const useStamps = stamped >= Math.max(2, pageData.length * 0.5);
+    const useStamps = set.off == null && stamped >= Math.max(2, pageData.length * 0.5);
     let rec = nm.rec;
     if (useStamps) { const m = pageData.map(p => p.raw.match(/(?:^|[^\w-])(?:\d{1,2}-)?(SER|FER|ER)-\d{1,5}\b/)).find(Boolean); rec = rec || (m && m[1]) || 'ER'; }
     if (!rec) return null;
-    const nums = useStamps ? stampPages(pageData.map(p => p.raw), rec) : printedPages(pageData, rec);
+    const nums = set.off != null ? pageData.map((p, i) => i + 1 + set.off > 0 ? i + 1 + set.off : null) : useStamps ? stampPages(pageData.map(p => p.raw), rec) : printedPages(pageData);
     const pages = {};
     let dups = 0;
     pageData.forEach((p, i) => { const n = nums[i]; if (n == null) return; if (pages[n]) dups++; else pages[n] = p; });
     const r = recordFrom(name, pages, rec, nm.vol || null);
-    if (r) { r.dups = dups; r.unnumbered = nums.filter(n => n == null).length; }
+    if (r) { r.manual = set.off != null; r.noText = pageData.filter(p => p.raw.trim().length < 20).length > pageData.length / 2; r.dups = dups; r.unnumbered = nums.filter(n => n == null).length; }
     return r;
   }
   // Transcript page numbers. Every number standing alone in the top or bottom margin is a candidate.  Documents
   // inside a clerk's transcript carry their own page numbers too, so the numbering chosen is the one that
   // explains the most pages in a row across the whole file, not whatever number comes first.
-  function marginNumbers(p, rec) {
+  function pageNumbersOn(p, whole) {
     const w = p.w || 612, h = p.h || 792, its = p.items || [], out = [];
-    const re = new RegExp('^(?:-\\s*)?(?:page\\s*|p\\.\\s*)?((?:\\d{1,2}\\s*-?\\s*)?A?[CR]\\.?T\\.?[\\s-]*)?0*(\\d{1,5})(?:\\s*-)?$', 'i');
-    for (let i = 0; i < its.length; i++) {
-      const a = its[i], y = a.t[5];
-      if (!(y > h * 0.84 || y < h * 0.12)) continue;
-      // join pieces of one stamp that the PDF stores separately ("3" "79")
-      let end = a, k = i;
-      for (;;) {
-        const x = a.t[4];
-        const m = p.raw.slice(a.s, end.e).trim().match(re);
-        const nx = its[k + 1], pv = its[i - 1];
-        const joins = (l, r) => l && r && Math.abs(l.t[5] - r.t[5]) < 2 && r.t[4] - (l.t[4] + l.w) < l.h * 0.35 && r.t[4] >= l.t[4] && /\d$/.test(p.raw.slice(l.s, l.e)) && /^\d/.test(p.raw.slice(r.s, r.e));
-        if (joins(end, nx)) { end = nx; k++; continue; }
-        if (m && x > w * 0.12 && !joins(pv, a)) out.push({ n: +m[2], lab: !!m[1] });
-        break;
-      }
+    let k = 0;
+    for (const m of p.raw.matchAll(/(?<![\d.,:\/§$#])(\d{1,6})(?![\d:\/]|[.,]\d)/g)) {
+      const n = +m[1]; if (!n || n > 99999) continue;
+      while (k < its.length && its[k].e <= m.index) k++;
+      const it = its[k]; if (!it) break;
+      const [x, y] = it.u || [it.t[4], h - it.t[5]];
+      if (!whole && !(y < h * 0.17 || y > h * 0.87)) continue;
+      out.push({ n, lab: /(?:[CR]\.?T\.?|page|p\.)[\s-]*$/i.test(p.raw.slice(Math.max(0, m.index - 6), m.index)) });
     }
     return out;
   }
-  function printedPages(pageData, rec) {
-    const N = pageData.length, C = pageData.map(p => marginNumbers(p, rec));
+  function printedPages(pageData) {
+    const need = Math.max(1, pageData.length * 0.4);
+    for (const whole of [false, true]) {
+      const r = numberPages(pageData, whole);
+      if (r.read >= need) { r.inferred.forEach(i => { pageData[i].inferred = true; }); return r.nums; }
+    }
+    return pageData.map(() => null);
+  }
+  function numberPages(pageData, whole) {
+    const N = pageData.length, C = pageData.map(p => pageNumbersOn(p, whole)), inferred = [];
     const count = {};
     C.forEach((cs, i) => new Set(cs.map(c => c.n - i)).forEach(o => { count[o] = (count[o] || 0) + 1; }));
     const offs = Object.keys(count).map(Number).filter(o => count[o] >= Math.min(3, N)).sort((a, b) => count[b] - count[a]).slice(0, 60);
-    if (!offs.length) return C.map(() => null);
+    if (!offs.length) return { nums: C.map(() => null), read: 0, inferred };
     const cost = (i, o) => { const c = C[i].filter(x => x.n - i === o); return c.length ? (c.some(x => x.lab) ? -0.5 : 0) : 1; };
     let best = offs.map(o => cost(0, o)); const back = [];
     for (let i = 1; i < N; i++) {
@@ -640,35 +658,38 @@ const CC = (() => {
     for (let i = N - 2; i >= 0; i--) { k = back[i][k]; path.unshift(k); }
     const hit = (i, kk) => C[i].some(x => x.n - i === offs[kk]);
     // a page whose own number could not be read takes its place in the sequence only between two pages that were read
-    return path.map((kk, i) => {
-      if (hit(i, kk)) return i + offs[kk];
+    let read = 0;
+    const nums = path.map((kk, i) => {
+      if (hit(i, kk)) { read++; return i + offs[kk]; }
       let a = i, b = i;
       while (a >= 0 && path[a] === kk && !hit(a, kk)) a--;
       while (b < N && path[b] === kk && !hit(b, kk)) b++;
       if (a < 0 || b >= N || path[a] !== kk || path[b] !== kk) return null;
-      pageData[i].inferred = true;
+      inferred.push(i);
       return i + offs[kk];
     });
+    return { nums, read, inferred };
   }
   // Build page text from pdf.js text items, breaking lines where the baseline moves.
-  function pdfPageText(items, pageW) {
+  function pdfPageText(items, pageW, vp) {
     let raw = '', lastY = null, lastX = null;
     const out = [];
     items.forEach(it => {
       if (!it.str && !it.hasEOL) return;
-      const x = it.transform[4], y = it.transform[5], h = Math.abs(it.transform[3]) || 10;
+      const x = it.transform[4], y = it.transform[5], h = Math.abs(it.transform[3]) || Math.hypot(it.transform[0], it.transform[1]) || 10;
+      const u = vp ? vp.convertToViewportPoint(x, y) : null;
       // leave out the line-number gutter and reporters' timestamps in the left margin
       if (pageW) {
         const s = it.str.trim();
-        if (/^\d{1,2}$/.test(s) && +s <= 28 && x < pageW * 0.13) return;
-        if (/^\d\d:\d\d:\d\d$/.test(s) && x < pageW * 0.22) return;
+        if (/^\d{1,2}$/.test(s) && +s <= 28 && (u ? u[0] : x) < pageW * 0.13) return;
+        if (/^\d\d:\d\d:\d\d$/.test(s) && (u ? u[0] : x) < pageW * 0.22) return;
       }
       if (lastY !== null) {
         if (Math.abs(y - lastY) > h * 0.5) { if (!raw.endsWith('\n')) raw += '\n'; }
         else if (lastX !== null && x - lastX > h * 0.15 && !/\s$/.test(raw) && !/^\s/.test(it.str)) raw += ' ';
       }
       const s = raw.length; raw += it.str;
-      out.push({ s, e: raw.length, t: it.transform, w: it.width, h });
+      out.push({ s, e: raw.length, t: it.transform, w: it.width, h, u });
       lastY = y; lastX = x + it.width;
       if (it.hasEOL) { raw += '\n'; lastX = null; }
     });
@@ -773,6 +794,6 @@ const CC = (() => {
     return out;
   }
 
-  return { recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
+  return { recFromText, recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
 })();
 if (typeof module !== 'undefined') module.exports = CC;

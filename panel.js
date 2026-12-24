@@ -2,7 +2,7 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const KEY = 'cc:';
-const st = { briefName: '', blocks: [], cites: [], fnNum: {}, srcs: {}, list: [], stats: {}, sel: -1, marks: {}, extra: {}, walks: new Map(), skipped: [], records: [], recIndex: [], zoom: { mode: 'width', f: 1 } };
+const st = { briefName: '', blocks: [], cites: [], fnNum: {}, srcs: {}, list: [], stats: {}, sel: -1, marks: {}, extra: {}, walks: new Map(), skipped: [], records: [], recIndex: [], need: [], loading: '', zoom: { mode: 'width', f: 1 } };
 try { const z = JSON.parse(localStorage.getItem(KEY + 'zoom') || 'null'); if (z && z.mode) st.zoom = z; } catch (e) {}
 
 /* ---------- saved marks (this browser only) ---------- */
@@ -17,7 +17,42 @@ const pdfLib = () => pdfReady = pdfReady || loadScript(PDFJS + 'pdf.min.js').the
   window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
   return window.pdfjsLib;
 });
-function busy(msg) { $('#src').innerHTML = `<div class="empty"><h2>Reading files…</h2><p>${esc(msg)}</p></div>`; }
+const say = msg => { const el = $('#status'); if (el) el.textContent = msg || ''; };
+function busy(msg) {
+  st.loading = msg;
+  say('Reading ' + msg);
+  const w = $('#loadmsg');
+  if (w) w.textContent = 'Reading ' + msg;
+  else if (st.sel < 0) $('#src').innerHTML = `<div class="empty"><h2>Reading files…</h2><p id="loadmsg">Reading ${esc(msg)}</p></div>`;
+}
+/* PDFs the panel could not use on its own, and what the person told it about them */
+const fileSet = name => { try { return JSON.parse(localStorage.getItem(KEY + 'file:' + name) || 'null') || {}; } catch (e) { return (st.fileSets || {})[name] || {}; } };
+function saveFileSet(name, v) { (st.fileSets = st.fileSets || {})[name] = v; try { localStorage.setItem(KEY + 'file:' + name, JSON.stringify(v)); } catch (e) {} }
+const RECS = [['RT', 'RT'], ['CT', 'CT'], ['ART', 'ART'], ['ACT', 'ACT'], ['ER', 'ER'], ['SER', 'SER']];
+function needHTML() {
+  if (!st.need.length) return '';
+  const one = (q, k) => `<div class="need" data-k="${k}"><b>${esc(q.name)}</b><br>${esc(q.why)}
+    ${q.rec ? '' : `<div class="more">${RECS.map(([v, l]) => `<button class="chip" data-rec="${v}">${l}</button>`).join('')}</div>`}
+    ${q.rec ? `<div class="setnum">Open the PDF and pick any page that shows its ${esc(q.rec)} number.<br>PDF page <input id="np-${k}" inputmode="numeric" size="5" aria-label="PDF page"> is ${esc(q.rec)} page <input id="nn-${k}" inputmode="numeric" size="5" aria-label="Printed page number"> <button class="chip" data-num="1">Use</button></div>` : ''}</div>`;
+  const known = st.need.filter(q => q.rec), other = st.need.filter(q => !q.rec);
+  return (known.length ? `<div class="alert">${known.map(q => one(q, st.need.indexOf(q))).join('')}</div>` : '') +
+    (other.length ? `<details class="needs"${other.length < 3 ? ' open' : ''}><summary>${other.length} PDF${other.length > 1 ? 's' : ''} not used yet. If one is part of the record, pick which part.</summary>${other.map(q => one(q, st.need.indexOf(q))).join('')}</details>` : '');
+}
+function needClick(e) {
+  const b = e.target.closest('.need button'); if (!b) return false;
+  const k = +b.closest('.need').dataset.k, q = st.need[k], set = fileSet(q.name);
+  if (b.dataset.rec) set.rec = b.dataset.rec;
+  else {
+    const a = parseInt($('#np-' + k).value, 10), n = parseInt($('#nn-' + k).value, 10);
+    if (!(a > 0 && n > 0)) { $('#np-' + k).focus(); return true; }
+    set.rec = q.rec; set.off = n - a;
+  }
+  saveFileSet(q.name, set);
+  st.need.splice(k, 1);
+  takeRecord(q.name, finishRecord(q.name, q.pd, q.pdf));
+  st.walks.clear(); renderAll();
+  return true;
+}
 
 async function addRecord(f) {
   if (/\.txt$/i.test(f.name)) return CC.parseRecordText(f.name, await f.text());
@@ -29,27 +64,38 @@ async function addRecord(f) {
     const pg = await pdf.getPage(i);
     const vp = pg.getViewport({ scale: 1 });
     const tc = await pg.getTextContent();
-    pd.push({ ...CC.pdfPageText(tc.items, vp.width), index: i, w: vp.width, h: vp.height });
+    pd.push({ ...CC.pdfPageText(tc.items, vp.width, vp), index: i, w: vp.width, h: vp.height });
+    pg.cleanup();
   }
-  const r = CC.parseRecordPdf(f.name, pd);
+  return finishRecord(f.name, pd, pdf);
+}
+function finishRecord(name, pd, pdf) {
+  const set = fileSet(name), r = CC.parseRecordPdf(name, pd, set);
   if (r) { r.pdf = pdf; return r; }
-  if (pd.filter(p => p.raw.trim().length < 20).length > pd.length / 2) return { why: ' (a scan with no readable text: in Acrobat, run Scan & OCR, then add it again)' };
-  if (CC.recFromName(f.name)) return { why: ' (no printed page numbers could be read in it)' };
-  return null;
+  const rec = set.rec || (CC.recFromName(name) || CC.recFromText(pd) || {}).rec || null;
+  const scan = pd.filter(p => p.raw.trim().length < 20).length > pd.length / 2;
+  const why = !rec ? 'Its name does not say which part of the record it is.' : scan ? 'This is a scan with no readable text. In Acrobat, run Scan & OCR and add it again, or set the numbering here (quotes will not be checked).' : 'The panel could not read its page numbers, so it does not know which page is which.';
+  return { need: { name, pd, pdf, rec, why } };
+}
+function takeRecord(name, r) {
+  st.records = st.records.filter(x => x.file !== name);
+  st.need = st.need.filter(x => x.name !== name);
+  if (r.need) st.need.push(r.need); else st.records.push(r);
+  st.recIndex = st.records.filter(x => /ER$/.test(x.rec)).flatMap(x => CC.recordIndex(x).map(e => ({ ...e, rec: x.rec }))).sort((p, q) => p.start - q.start);
 }
 
 async function addFiles(files, mode) {
   let briefSet = false;
+  st.skipped = st.skipped.filter(s => ![...files].some(f => s.startsWith(f.name)));
   for (const f of files) {
     if (/^\.|^~\$/.test(f.name)) continue;
     if (/\.(pdf|txt)$/i.test(f.name)) {
       let r = null;
-      try { busy(f.name); r = await addRecord(f); } catch (e) { r = null; }
-      if (r && r.why) { st.skipped.push(f.name + r.why); continue; }
-      if (!r) { st.skipped.push(f.name + (/\.pdf$/i.test(f.name) ? ' (not a record file: name it like 2RT.pdf or 1CT.pdf, or use an ER with ER- page stamps)' : '')); continue; }
-      st.records = st.records.filter(x => x.file !== f.name);
-      st.records.push(r);
-      st.recIndex = st.records.filter(x => /ER$/.test(x.rec)).flatMap(x => CC.recordIndex(x).map(e => ({ ...e, rec: x.rec }))).sort((p, q) => p.start - q.start);
+      busy(f.name);
+      try { r = await addRecord(f); } catch (e) { st.skipped.push(f.name + ' (could not be opened: ' + (e && e.message || e) + ')'); continue; }
+      if (!r) { st.skipped.push(f.name + ' (no record pages found)'); continue; }
+      takeRecord(f.name, r);
+      if (st.sel >= 0) renderSource();
       continue;
     }
     if (!/\.docx$/i.test(f.name)) { st.skipped.push(f.name); continue; }
@@ -68,6 +114,7 @@ async function addFiles(files, mode) {
     st.list.push(s);
     s.cites.forEach(c => { st.srcs[c.key] = s; });
   }
+  st.loading = ''; say('');
   st.walks.clear();
   renderAll();
 }
@@ -369,10 +416,22 @@ function zoom(id) {
   try { localStorage.setItem(KEY + 'zoom', JSON.stringify(st.zoom)); } catch (e) {}
   renderSource();
 }
+function renumber() {
+  const c = st.cites[st.sel], r = setsFor(c).find(x => x.manual); if (!r) return;
+  saveFileSet(r.file, { rec: r.rec });
+  const pd = Object.values(r.pages).sort((a, b) => a.index - b.index);
+  st.records = st.records.filter(x => x !== r);
+  st.need.push({ name: r.file, pd, pdf: r.pdf, rec: r.rec, why: 'Set the numbering again.' });
+  renderSource();
+}
 function recordView(c) {
   const sets = setsFor(c);
   const what = { RT: "reporter's transcript", CT: "clerk's transcript", ART: "augmented reporter's transcript", ACT: "augmented clerk's transcript", SER: 'supplemental excerpts', ER: 'excerpts of record' }[c.rec] || 'record';
-  if (!sets.length) return `<div class="alert">No ${what} loaded. Add it as a PDF${/ER$/.test(c.rec) ? '' : `, named like ${c.vol ? c.vol : '2'}${c.rec}.pdf, or one file with all volumes named ${c.rec}.pdf`}, and ${esc(c.text)} will open to that page.</div>`;
+  const needs = st.need.some(q => !q.rec || q.rec === c.rec) ? needHTML() : '';
+  if (!sets.length && st.loading) return `<div class="alert"><b>Still reading files.</b> This cite will open as soon as the ${what} is ready.<br><span id="loadmsg">Reading ${esc(st.loading)}</span></div>`;
+  const notRead = st.skipped.length ? `<p class="note">Not read: ${st.skipped.map(esc).join(', ')}</p>` : '';
+  if (!sets.length && st.need.some(q => q.rec === c.rec)) return needs + notRead;
+  if (!sets.length) return needs + `<div class="alert">No ${what} loaded. Add it as a PDF${/ER$/.test(c.rec) ? '' : `, named like ${c.vol ? c.vol : '2'}${c.rec}.pdf, or one file with all volumes named ${c.rec}.pdf`}, and ${esc(c.text)} will open to that page.</div>${notRead}`;
   const ranges = c.pin.ranges && c.pin.ranges.length ? c.pin.ranges : [[c.pin.page, c.pin.end]];
   const inPin = p => ranges.some(([a, b]) => p >= a && p <= b);
   const sibs = st.cites.filter(x => x.group === c.group && x.type === 'record' && x !== c && x.rec === c.rec);
@@ -385,16 +444,20 @@ function recordView(c) {
   if (dupSet) h += `<div class="alert">${esc(dupSet.file)} repeats page numbers, so its volumes probably restart at page 1. Load each volume as its own file (1${esc(c.rec)}.pdf, 2${esc(c.rec)}.pdf) so cites go to the right volume.</div>`;
   const docs = [...new Set(ranges.flatMap(([a, b]) => [recDoc(c, a), recDoc(c, b)]).filter(Boolean))];
   if (docs.length > 1) h += `<div class="alert">This cite runs across more than one document: ${docs.map(d => esc(d.title)).join('; ')}.</div>`;
+  const man = sets.find(r => r.manual);
+  if (man) h += `<p class="note">${esc(man.file)} is numbered by your setting, not by reading each page. Check the number printed on the page. <button class="chip" id="b-renum">Change</button></p>`;
   if (c.lines) h += `<p class="note">The cite gives line numbers. Check the lines on the page; the highlight shows quoted words only.</p>`;
   if (c.quotes.length) {
     const pref = c.vol ? sets.filter(r => r.vol === c.vol) : [];
+    const scan = (pref.length ? pref : sets).every(r => r.noText);
     const res = CC.locateRecordQuotes(pref.length ? pref : sets, c.quotes);
     const lab = ps => ps.map(p => esc(recLab(c, p))).join(', ');
     h += `<div class="box"><h3>Quoted language</h3>${res.map(r => {
       const pages = [...new Set(r.frags.flatMap(f => f.pages))].sort((x, y) => x - y);
       const miss = r.frags.filter(f => !f.where.length);
       let tag, msg;
-      if (!r.frags.length) { tag = 'warn">Check'; msg = 'Too short to match automatically.'; }
+      if (scan) { tag = 'warn">Check'; msg = 'This file is a scan with no readable text, so the quote could not be checked.'; }
+      else if (!r.frags.length) { tag = 'warn">Check'; msg = 'Too short to match automatically.'; }
       else if (miss.length === r.frags.length) { tag = 'bad">Not found'; msg = `Not found word for word in the loaded ${what}.`; }
       else if (miss.length) { tag = 'bad">Partly found'; msg = 'Not found word for word: ' + miss.map(f => `“${esc(f.frag)}”`).join(', ') + '.'; }
       else if (r.frags.every(f => f.pages.some(inPin))) { tag = 'good">On page'; msg = `Found on ${lab(pages.filter(inPin))}.`; }
@@ -684,6 +747,7 @@ function renderEmptySource() {
   const sk = {}; st.cites.forEach(c => { if (c.type === 'statute' && c.key && !c.bare && !statFor(c)) sk[c.key] = sk[c.key] || c; });
   const missS = Object.values(sk);
   $('#src').innerHTML = `<div class="empty">
+    ${needHTML()}
     <h2>Put the cursor in a cite.</h2>
     <p>The cited page shows here, with the page before and after and the quoted words highlighted. ${st.cites.length} cites found in this brief.</p>
     <ol class="steps">
@@ -756,7 +820,8 @@ async function rememberFiles(files) {
       if (k >= 0) list[k] = { name: f.name, data }; else list.push({ name: f.name, data });
     }
     await idbDo('readwrite', s => s.put(list, P.docKey));
-  } catch (e) { /* remembering is a convenience only */ }
+    return true;
+  } catch (e) { return false; }
 }
 async function restoreFiles() {
   try {
@@ -766,7 +831,7 @@ async function restoreFiles() {
 }
 async function forgetFiles() {
   try { await idbDo('readwrite', s => s.delete(P.docKey)); } catch (e) {}
-  st.list = []; st.srcs = {}; st.stats = {}; st.records = []; st.recIndex = []; st.walks.clear(); st.skipped = [];
+  st.list = []; st.srcs = {}; st.stats = {}; st.records = []; st.recIndex = []; st.walks.clear(); st.skipped = []; st.need = [];
   renderAll();
   status('Saved files cleared for this brief.');
 }
@@ -774,6 +839,8 @@ async function forgetFiles() {
 /* ---------- wiring ---------- */
 $('#src').addEventListener('click', e => {
   const id = e.target.closest('button')?.id;
+  if (needClick(e)) return;
+  if (id === 'b-renum') return renumber();
   if (id && /^z-/.test(id)) return zoom(id);
   if (id === 'b-ok') setMark('ok');
   else if (id === 'b-flag') setMark('flag');
@@ -808,7 +875,10 @@ document.addEventListener('keydown', e => {
   else if (k === 'f') { e.preventDefault(); setMark('flag'); }
   else if ((k === '-' || k === '=' || k === '+' || k === '0') && $('#src .pdfpage')) { e.preventDefault(); zoom(k === '-' ? 'z-out' : k === '0' ? 'z-page' : 'z-in'); }
 });
-const takeFiles = async (files) => { await rememberFiles(files); await addFiles(files, 'source'); };
+const takeFiles = async (files) => {
+  await addFiles(files, 'source');
+  if (!await rememberFiles(files)) status('These files work now, but were too large to save. Add them again next time you open the panel.');
+};
 $('#in-src').onchange = e => { takeFiles([...e.target.files]); e.target.value = ''; };
 $('#in-dir').onchange = e => { takeFiles([...e.target.files]); e.target.value = ''; };
 document.addEventListener('dragover', e => e.preventDefault());
