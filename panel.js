@@ -1,11 +1,13 @@
 {
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const st = { briefName: '', blocks: [], cites: [], fnNum: {}, srcs: {}, list: [], sel: -1, marks: {}, extra: {}, walks: new Map(), skipped: [], records: [], recIndex: [] };
+const KEY = 'cc:';
+const st = { briefName: '', blocks: [], cites: [], fnNum: {}, srcs: {}, list: [], stats: {}, sel: -1, marks: {}, extra: {}, walks: new Map(), skipped: [], records: [], recIndex: [], zoom: { mode: 'width', f: 1 } };
+try { const z = JSON.parse(localStorage.getItem(KEY + 'zoom') || 'null'); if (z && z.mode) st.zoom = z; } catch (e) {}
 
 /* ---------- saved marks (this browser only) ---------- */
-const loadMarks = () => { try { st.marks = JSON.parse(localStorage.getItem('cc:' + st.briefName) || '{}'); } catch (e) { st.marks = {}; } };
-const saveMarks = () => { try { localStorage.setItem('cc:' + st.briefName, JSON.stringify(st.marks)); } catch (e) {} };
+const loadMarks = () => { try { st.marks = JSON.parse(localStorage.getItem(KEY + st.briefName) || '{}'); } catch (e) { st.marks = {}; } };
+const saveMarks = () => { try { localStorage.setItem(KEY + st.briefName, JSON.stringify(st.marks)); } catch (e) {} };
 
 /* ---------- loading files ---------- */
 const PDFJS = 'lib/';
@@ -25,12 +27,15 @@ async function addRecord(f) {
   for (let i = 1; i <= pdf.numPages; i++) {
     if (i % 10 === 1) busy(`${f.name}: page ${i} of ${pdf.numPages}`);
     const pg = await pdf.getPage(i);
+    const vp = pg.getViewport({ scale: 1 });
     const tc = await pg.getTextContent();
-    pd.push({ ...CC.pdfPageText(tc.items), index: i });
+    pd.push({ ...CC.pdfPageText(tc.items, vp.width), index: i, w: vp.width, h: vp.height });
   }
   const r = CC.parseRecordPdf(f.name, pd);
-  if (r) r.pdf = pdf;
-  return r;
+  if (r) { r.pdf = pdf; return r; }
+  if (pd.filter(p => p.raw.trim().length < 20).length > pd.length / 2) return { why: ' (a scan with no readable text: in Acrobat, run Scan & OCR, then add it again)' };
+  if (CC.recFromName(f.name)) return { why: ' (no printed page numbers could be read in it)' };
+  return null;
 }
 
 async function addFiles(files, mode) {
@@ -40,18 +45,23 @@ async function addFiles(files, mode) {
     if (/\.(pdf|txt)$/i.test(f.name)) {
       let r = null;
       try { busy(f.name); r = await addRecord(f); } catch (e) { r = null; }
-      if (!r) { st.skipped.push(f.name + (/\.pdf$/i.test(f.name) ? ' (no ER page stamps found)' : '')); continue; }
+      if (r && r.why) { st.skipped.push(f.name + r.why); continue; }
+      if (!r) { st.skipped.push(f.name + (/\.pdf$/i.test(f.name) ? ' (not a record file: name it like 2RT.pdf or 1CT.pdf, or use an ER with ER- page stamps)' : '')); continue; }
       st.records = st.records.filter(x => x.file !== f.name);
       st.records.push(r);
-      st.recIndex = st.records.flatMap(x => CC.recordIndex(x)).sort((p, q) => p.start - q.start);
+      st.recIndex = st.records.filter(x => /ER$/.test(x.rec)).flatMap(x => CC.recordIndex(x).map(e => ({ ...e, rec: x.rec }))).sort((p, q) => p.start - q.start);
       continue;
     }
     if (!/\.docx$/i.test(f.name)) { st.skipped.push(f.name); continue; }
     let doc;
     try { doc = await CC.readDocx(JSZip, await f.arrayBuffer()); } catch (e) { st.skipped.push(f.name); continue; }
     const lexis = doc.paras.some(p => p.trim() === 'Reporter');
-    const asBrief = false && mode === 'brief' || (mode === 'auto' && !lexis && !CC.citeInName(f.name) && !briefSet && (/brief/i.test(f.name) || (!st.briefName && files.length === 1)));
+    const asBrief = false && mode === 'brief' || (mode === 'auto' && !lexis && !CC.citeInName(f.name) && !CC.statKey(f.name.replace(/_/g, ' ')) && !briefSet && (/brief/i.test(f.name) || (!st.briefName && files.length === 1)));
     if (asBrief) { setBrief(f.name, doc); briefSet = true; continue; }
+    if (!lexis) {
+      const ss = CC.parseStatute(f.name, doc);
+      if (ss) { st.stats[ss.key] = ss; continue; }
+    }
     const s = CC.parseSource(f.name, doc);
     if (s.kind === 'other') { st.skipped.push(f.name); continue; }
     st.list = st.list.filter(x => x.file !== f.name);
@@ -75,7 +85,6 @@ function setBrief(name, doc) {
   st.cites.forEach(c => { const k = c.text.replace(/\s+/g, ' '); seen[k] = (seen[k] || 0) + 1; c.id = k + '#' + seen[k]; });
   st.sel = -1; st.extra = {};
   loadMarks();
-  return;
 }
 
 /* ---------- helpers ---------- */
@@ -90,12 +99,26 @@ function srcFor(c) {
   }
   return null;
 }
-function recPageFor(n) {
-  for (const r of st.records) if (r.pages[n]) return { r, p: r.pages[n] };
+// record pages: same set (ER, SER, RT, CT, ART, ACT), the cited volume's file first
+const setsFor = c => st.records.filter(r => r.rec === (c.rec || 'ER'));
+function recPageFor(c, n) {
+  const sets = setsFor(c), pref = c.vol ? sets.filter(r => r.vol === c.vol) : [];
+  for (const r of [...pref, ...sets]) if (r.pages[n]) return { r, p: r.pages[n] };
   return null;
 }
-const recDoc = n => st.recIndex.filter(e => e.start <= n).slice(-1)[0];
-const hasSource = c => c.type === 'record' ? !!recPageFor(c.pin && c.pin.page) : c.type !== 'statute' && !!srcFor(c);
+const recDoc = (c, n) => /ER$/.test(c.rec || 'ER') ? st.recIndex.filter(e => e.rec === (c.rec || 'ER') && e.start <= n).slice(-1)[0] : null;
+const recLab = (c, n) => CC.recLabel(c.rec || 'ER', c.vol, n);
+function statFor(c) {
+  if (!c.key) return null;
+  if (st.stats[c.key]) return st.stats[c.key];
+  if (/^cir/.test(c.key)) {
+    let best = null;
+    for (const k in st.stats) if ((c.key.startsWith(k + '.') || c.key.startsWith(k + '-')) && (!best || k.length > best.length)) best = k;
+    return best ? st.stats[best] : null;
+  }
+  return null;
+}
+const hasSource = c => c.type === 'record' ? !!(c.pin && recPageFor(c, c.pin.page)) : c.type === 'statute' ? !!statFor(c) : !!srcFor(c);
 function walkFor(s, L) {
   const k = s.file + '|' + L;
   if (!st.walks.has(k)) st.walks.set(k, CC.pageWalk(s, L));
@@ -137,12 +160,13 @@ function windows(c, s, walk) {
   return merged;
 }
 
-function textWithMarks(raw, from, to, marks) {
-  // raw slice [from,to) with highlight ranges (absolute offsets) and Lexis tokens cleaned up
-  let h = '', open = false;
+function textWithMarks(raw, from, to, marks, fm) {
+  // raw slice [from,to) with quote highlights and the source's italics, bold and underlining
+  // (both as absolute offsets), and Lexis tokens cleaned up
+  fm = fm || [];
+  let h = '', cur = null;
+  const close = () => { if (cur) h += cur.m ? '</mark>' : '</span>'; cur = null; };
   for (let j = from; j < to; j++) {
-    const inM = marks.some(([a, b]) => j >= a && j < b);
-    if (inM !== open) { h += inM ? '<mark>' : '</mark>'; open = inM; }
     const ch = raw[j];
     if (ch === '\u0001') {
       const e = raw.indexOf('\u0002', j);
@@ -151,36 +175,52 @@ function textWithMarks(raw, from, to, marks) {
       j = e; continue;
     }
     if (ch === 'H' || ch === '[') { const t = raw.slice(j, j + 16).match(/^(?:HN\d+\[\[\]\]|\[\*+\d+\]\s?)/); if (t) { j += t[0].length - 1; continue; } }
+    const m = marks.some(([a, b]) => j >= a && j < b);
+    let f = 0; for (const [a, b, x] of fm) if (j >= a && j < b) f |= x;
+    if (!cur || cur.m !== m || cur.f !== f) {
+      close(); cur = { m, f };
+      const cls = [f & 1 ? 'fi' : '', f & 2 ? 'fb' : '', f & 4 ? 'fu' : ''].filter(Boolean).join(' ');
+      h += (m ? '<mark' : '<span') + (cls ? ` class="${cls}"` : '') + '>';
+    }
     h += esc(ch);
   }
-  if (open) h += '</mark>';
+  close();
   return h;
 }
 
 function renderWindow(c, s, walk, lo, hi, pins, frags) {
   const ps = [], notesHere = [];
   let started = false;
-  walk.forEach(pcs => {
+  walk.forEach((pcs, pi) => {
     if (!pcs) return;
     const live = pcs.some(x => (x.t && x.t.trim() && x.page >= lo && x.page <= hi) || (x.marker >= lo && x.marker <= hi));
     if (!live) return;
     let raw = '';
     pcs.forEach(x => { if (x.t != null) { x.o = raw.length; raw += x.t; } });
     const marks = CC.marksIn(raw, frags);
+    // the source paragraph's formatting, moved onto this joined text
+    const fm = [];
+    ((s.fmt && s.fmt[pi]) || []).forEach(([a, b, f]) => pcs.forEach(x => {
+      if (x.t == null || x.po == null) return;
+      const s0 = Math.max(a, x.po), e0 = Math.min(b, x.po + x.t.length);
+      if (s0 < e0) fm.push([s0 - x.po + x.o, e0 - x.po + x.o, f]);
+    }));
     let h = '';
     pcs.forEach(x => {
       if (x.marker != null) { h += `<span class="pg${pins(x.marker) ? ' pin' : ''}">p. ${esc(pgLabel(c, x.marker))}</span>`; if (x.marker >= lo) started = true; return; }
       if (!x.t) return;
       if (!started && x.t.trim() && x.page >= lo) { h += `<span class="pg${pins(x.page) ? ' pin' : ''}">p. ${esc(pgLabel(c, x.page))}${x.page === walk.firstPage ? '' : ', cont.'}</span>`; started = true; }
       const cls = x.page < lo || x.page > hi ? 'out' : pins(x.page) ? 'on' : 'near';
-      h += `<span class="${cls}">${textWithMarks(raw, x.o, x.o + x.t.length, marks)}</span>`;
+      h += `<span class="${cls}">${textWithMarks(raw, x.o, x.o + x.t.length, marks, fm)}</span>`;
       if (x.page >= lo && x.page <= hi) for (const m of x.t.matchAll(/\u0001(\d+)\u0002/g)) notesHere.push(m[1]);
     });
     ps.push(`<p>${h}</p>`);
   });
   const fn = notesHere.map(id => {
     const raw = (s.notes[id] || []).join('\n');
-    return `<p>${textWithMarks(raw, 0, raw.length, CC.marksIn(raw, frags)).replace(/\n/g, '<br>')}</p>`;
+    const fm = []; let off = 0;
+    (s.notes[id] || []).forEach((p, k) => { (((s.notesFmt || {})[id] || [])[k] || []).forEach(([a, b, f]) => fm.push([a + off, b + off, f])); off += p.length + 1; });
+    return `<p>${textWithMarks(raw, 0, raw.length, CC.marksIn(raw, frags), fm).replace(/\n/g, '<br>')}</p>`;
   }).join('');
   return ps.join('') + (fn ? `<div class="fns"><div class="wtitle">Footnotes on these pages</div>${fn}</div>` : '');
 }
@@ -217,11 +257,15 @@ function renderSource() {
   const m = mark(c);
   const s = c.type === 'record' || c.type === 'statute' ? null : srcFor(c);
   st.curSrc = s;
-  const doc = c.type === 'record' && c.pin ? recDoc(c.pin.page) : null;
-  const name = (s && s.caseName) || c.name || (c.type === 'record' ? (doc ? doc.title : 'Record citation') : c.type === 'statute' ? 'Statute' : 'Citation');
+  const doc = c.type === 'record' && c.pin ? recDoc(c, c.pin.page) : null;
+  const ss = c.type === 'statute' ? statFor(c) : null;
+  const recName = { RT: "Reporter's Transcript", CT: "Clerk's Transcript", ART: "Augmented Reporter's Transcript", ACT: "Augmented Clerk's Transcript", SER: 'Supplemental Excerpts of Record', ER: 'Excerpts of Record' };
+  const name = (s && s.caseName) || c.name || (c.type === 'record' ? (doc ? doc.title : (recName[c.rec] || 'Record') + (c.vol ? `, Volume ${c.vol}` : '')) : c.type === 'statute' ? (ss ? ss.title : c.text) : 'Citation');
   let h = `<div class="card"><h2>${esc(name)}</h2><p class="citeline">${esc(c.text)}${c.fn ? ` <span class="note">(brief n.${c.fn})</span>` : ''}</p>`;
   if (s) h += `<p class="file">${esc(s.file.replace(/^[0-9a-f]{8}-/, ''))}</p>`;
-  else if (doc) h += `<p class="file">ER-${doc.start}${doc.end > doc.start ? '–' + doc.end : ''} · filed ${esc(doc.date)} · Dkt. ${esc(doc.dkt)}</p>`;
+  else if (doc) h += `<p class="file">${esc(recLab(c, doc.start))}${doc.end > doc.start ? '–' + doc.end : ''} · filed ${esc(doc.date)} · Dkt. ${esc(doc.dkt)}</p>`;
+  else if (ss) h += `<p class="file">${esc(ss.file.replace(/^[0-9a-f]{8}-/, ''))}</p>`;
+  else if (c.type === 'record' && setsFor(c).length) h += `<p class="file">${esc(setsFor(c).filter(r => !c.vol || !r.vol || r.vol === c.vol).map(r => r.file).join(', '))}</p>`;
   else h += '<p class="file">&nbsp;</p>';
   h += `<div class="actions">
     <button class="btn${m.s === 'ok' ? ' on' : ''}" id="b-ok">${m.s === 'ok' ? '✓ Verified' : 'Mark verified'}</button>
@@ -235,7 +279,7 @@ function renderSource() {
   if (c.type === 'record') {
     h += recordView(c);
   } else if (c.type === 'statute') {
-    h += `<div class="alert">Statute files are not matched yet. Send a sample Lexis statute file and this will open to the section.</div>`;
+    h += statuteView(c, ss);
   } else if (!s) {
     const want = c.vol && c.rep ? `${c.vol} ${c.rep}${c.first ? ' ' + c.first : ''}` : c.text;
     h += `<div class="alert">No file loaded for <b>${esc(want)}</b>. Add the Lexis Word file for this case and it will open here.</div>`;
@@ -265,33 +309,93 @@ function renderSource() {
   paintPdfPages();
   $('#src').scrollTop = 0;
   if ($('#src .pdfpage')) return; // PDF pages handle their own scrolling once sized
-  const firstPin = $('#src .text mark') || $('#src .rectext:not(.near)') || $('#src .text .pg.pin') || $('#src .wtitle .pg.pin') || $('#src .text .on');
+  const firstPin = $('#src .stat mark') || $('#subtarget') || $('#src .text mark') || $('#src .rectext:not(.near)') || $('#src .text .pg.pin') || $('#src .wtitle .pg.pin') || $('#src .text .on');
   if (firstPin) firstPin.scrollIntoView({ block: 'center' });
   $('#src').scrollTop = Math.max(0, $('#src').scrollTop - 40);
 }
 
+/* ---------- statutes, rules, constitutions ---------- */
+function statuteView(c, s) {
+  if (!c.key) return `<div class="alert">This section number has no code in front of it, and the brief does not say which code bare section numbers refer to.</div>`;
+  if (!s) return `<div class="alert">No file loaded for <b>${esc(c.text)}</b>. Add the Lexis Word file for it and it will open here.</div>`;
+  let h = '';
+  if (s.current) h += `<p class="note">${esc(s.current)} Check that this is the version that applies to the case.</p>`;
+  if (s.key !== c.key) h += `<div class="alert">This file is ${esc(s.title)}. The cite is to a part of it.</div>`;
+  if (c.bare) h += `<p class="note">Read as ${esc(s.title)}, from the code cited before it in the brief or the brief's statement of which code it refers to.</p>`;
+  const range = c.sub ? CC.subRange(s, c.sub) : null;
+  if (c.sub && !range) h += `<div class="alert">Subdivision ${esc(c.sub)} was not found in this file. Showing the whole provision.</div>`;
+  const frags = c.quotes.flatMap(CC.fragments);
+  if (c.quotes.length) {
+    const body = s.paras.slice(s.from, s.to).map(p => CC.cleanMap(p).clean);
+    const sub = range ? s.paras.slice(range[0], range[1]).map(p => CC.cleanMap(p).clean) : body;
+    h += `<div class="box"><h3>Quoted language</h3>${c.quotes.map(q => {
+      const fs = CC.fragments(q);
+      const inSub = fs.every(f => sub.some(t => t.includes(f))), inBody = fs.every(f => body.some(t => t.includes(f)));
+      const some = fs.some(f => body.some(t => t.includes(f)));
+      let tag, msg;
+      if (!fs.length) { tag = 'warn">Check'; msg = 'Too short to match automatically.'; }
+      else if (inSub) { tag = 'good">Found'; msg = range ? `Found in ${esc(c.sub)}.` : 'Found in this provision.'; }
+      else if (inBody) { tag = 'warn">Other part'; msg = `Found in this provision, but not in ${esc(c.sub)}.`; }
+      else if (some) { tag = 'bad">Partly found'; msg = 'Not all of it is found word for word.'; }
+      else { tag = 'bad">Not found'; msg = 'Not found word for word in this file.'; }
+      return `<div class="q"><span class="tag ${tag}</span><div><i>“${esc(q)}”</i><br><span class="note">${msg}</span></div></div>`;
+    }).join('')}</div>`;
+  }
+  h += '<div class="text stat">';
+  for (let i = s.from; i < s.to; i++) {
+    const p = s.paras[i]; if (!p.trim()) continue;
+    const on = range && i >= range[0] && i < range[1];
+    h += `<p class="${range ? (on ? 'on' : 'near') : 'on'}"${range && i === range[0] ? ' id="subtarget"' : ''}>${textWithMarks(p, 0, p.length, CC.marksIn(p, frags), s.fmt && s.fmt[i])}</p>`;
+  }
+  h += '</div>';
+  if (s.to < s.paras.length) h += '<p class="note">Lexis history and notes are not shown.</p>';
+  return h;
+}
+
 /* ---------- record pages ---------- */
+function zoomBar() {
+  const z = st.zoom;
+  const lab = z.mode === 'page' ? 'Whole page' : z.mode === 'width' ? 'Fit width' : Math.round(z.f * 100) + '%';
+  return `<div class="zoombar"><button class="chip" id="z-out" title="Zoom out (−)">−</button><span class="zl">${lab}</span><button class="chip" id="z-in" title="Zoom in (+)">+</button><button class="chip${z.mode === 'page' ? ' on' : ''}" id="z-page" title="Whole page (0)">Whole page</button><button class="chip${z.mode === 'width' ? ' on' : ''}" id="z-width">Fit width</button></div>`;
+}
+function zoom(id) {
+  const z = st.zoom, f = st.lastRatio || 1;
+  if (id === 'z-page') st.zoom = { mode: 'page', f };
+  else if (id === 'z-width') st.zoom = { mode: 'width', f: 1 };
+  else {
+    const nf = Math.min(3, Math.max(0.3, (z.mode === 'factor' ? z.f : f) * (id === 'z-in' ? 1.15 : 1 / 1.15)));
+    st.zoom = { mode: 'factor', f: Math.round(nf * 100) / 100 };
+  }
+  try { localStorage.setItem(KEY + 'zoom', JSON.stringify(st.zoom)); } catch (e) {}
+  renderSource();
+}
 function recordView(c) {
-  if (!st.records.length) return `<div class="alert">No excerpts of record loaded. Add the ER as a PDF and ${esc(c.text)} will open to that page.</div>`;
+  const sets = setsFor(c);
+  const what = { RT: "reporter's transcript", CT: "clerk's transcript", ART: "augmented reporter's transcript", ACT: "augmented clerk's transcript", SER: 'supplemental excerpts', ER: 'excerpts of record' }[c.rec] || 'record';
+  if (!sets.length) return `<div class="alert">No ${what} loaded. Add it as a PDF${/ER$/.test(c.rec) ? '' : `, named like ${c.vol ? c.vol : '2'}${c.rec}.pdf, or one file with all volumes named ${c.rec}.pdf`}, and ${esc(c.text)} will open to that page.</div>`;
   const ranges = c.pin.ranges && c.pin.ranges.length ? c.pin.ranges : [[c.pin.page, c.pin.end]];
   const inPin = p => ranges.some(([a, b]) => p >= a && p <= b);
-  const sibs = st.cites.filter(x => x.group === c.group && x.type === 'record' && x !== c);
+  const sibs = st.cites.filter(x => x.group === c.group && x.type === 'record' && x !== c && x.rec === c.rec);
   const inSib = p => sibs.some(x => (x.pin.ranges || [[x.pin.page, x.pin.end]]).some(([a, b]) => p >= a && p <= b));
   let h = '';
-  const missing = []; ranges.forEach(([a, b]) => { for (let p = a; p <= b; p++) if (!recPageFor(p)) missing.push(p); });
-  if (missing.length) h += `<div class="alert"><b>ER-${missing.join(', ER-')} is not in the loaded record.</b> Loaded: ${st.records.map(r => `ER-${r.lo}–${r.hi}`).join(', ')}.</div>`;
-  // a cited range that crosses into another document
-  const docs = [...new Set(ranges.flatMap(([a, b]) => [recDoc(a), recDoc(b)]).filter(Boolean))];
+  const missing = []; ranges.forEach(([a, b]) => { for (let p = a; p <= b; p++) if (!recPageFor(c, p)) missing.push(p); });
+  if (missing.length) h += `<div class="alert"><b>${missing.map(p => esc(recLab(c, p))).join(', ')} ${missing.length > 1 ? 'are' : 'is'} not in the loaded files.</b> Loaded: ${sets.map(r => esc(CC.recLabel(r.rec, r.vol, r.lo)) + '–' + r.hi).join(', ')}.</div>`;
+  if (c.vol && sets.length && !sets.some(r => r.vol === c.vol) && sets.some(r => r.vol)) h += `<div class="alert">No file for volume ${esc(c.vol)} is loaded. Pages were looked up in the other volumes.</div>`;
+  const dupSet = sets.find(r => r.dups);
+  if (dupSet) h += `<div class="alert">${esc(dupSet.file)} repeats page numbers, so its volumes probably restart at page 1. Load each volume as its own file (1${esc(c.rec)}.pdf, 2${esc(c.rec)}.pdf) so cites go to the right volume.</div>`;
+  const docs = [...new Set(ranges.flatMap(([a, b]) => [recDoc(c, a), recDoc(c, b)]).filter(Boolean))];
   if (docs.length > 1) h += `<div class="alert">This cite runs across more than one document: ${docs.map(d => esc(d.title)).join('; ')}.</div>`;
+  if (c.lines) h += `<p class="note">The cite gives line numbers. Check the lines on the page; the highlight shows quoted words only.</p>`;
   if (c.quotes.length) {
-    const res = CC.locateRecordQuotes(st.records, c.quotes);
-    const lab = ps => ps.map(p => 'ER-' + p).join(', ');
+    const pref = c.vol ? sets.filter(r => r.vol === c.vol) : [];
+    const res = CC.locateRecordQuotes(pref.length ? pref : sets, c.quotes);
+    const lab = ps => ps.map(p => esc(recLab(c, p))).join(', ');
     h += `<div class="box"><h3>Quoted language</h3>${res.map(r => {
       const pages = [...new Set(r.frags.flatMap(f => f.pages))].sort((x, y) => x - y);
       const miss = r.frags.filter(f => !f.where.length);
       let tag, msg;
       if (!r.frags.length) { tag = 'warn">Check'; msg = 'Too short to match automatically.'; }
-      else if (miss.length === r.frags.length) { tag = 'bad">Not found'; msg = 'Not found word for word in the loaded record.'; }
+      else if (miss.length === r.frags.length) { tag = 'bad">Not found'; msg = `Not found word for word in the loaded ${what}.`; }
       else if (miss.length) { tag = 'bad">Partly found'; msg = 'Not found word for word: ' + miss.map(f => `“${esc(f.frag)}”`).join(', ') + '.'; }
       else if (r.frags.every(f => f.pages.some(inPin))) { tag = 'good">On page'; msg = `Found on ${lab(pages.filter(inPin))}.`; }
       else if (r.frags.every(f => f.pages.some(p => inPin(p) || inSib(p)))) { tag = 'warn">Other cited page'; msg = `Not on ${esc(c.text)}. Found on ${lab(pages.filter(inSib))}, which is also cited here.`; }
@@ -303,13 +407,15 @@ function recordView(c) {
   const extra = st.extra[c.i] || { b: 0, a: 0 };
   const lo = Math.min(...ranges.map(r => r[0])) - 1 - extra.b, hi = Math.max(...ranges.map(r => r[1])) + 1 + extra.a;
   const frags = c.quotes.flatMap(CC.fragments);
+  const anyPdf = sets.some(r => r.pdf);
+  if (anyPdf) h += zoomBar();
   h += `<div class="more"><button class="chip" id="b-before">Show an earlier page</button></div>`;
   for (let n = lo; n <= hi; n++) {
-    const got = recPageFor(n); if (!got) continue;
-    const marks = frags.length ? CC.recordMarks(got.p, recPageFor(n - 1)?.p, recPageFor(n + 1)?.p, frags) : [];
-    const d = recDoc(n);
-    h += `<div class="wtitle"><span class="pg${inPin(n) ? ' pin' : ''}">ER-${n}</span>${d ? esc(d.title) : ''}</div>`;
-    if (got.r.pdf) h += `<div class="pdfpage${inPin(n) ? ' cited' : ''}" data-n="${n}" data-marks="${esc(JSON.stringify(marks))}"><div class="note" style="padding:12px">Loading page…</div></div>`;
+    const got = recPageFor(c, n); if (!got) continue;
+    const marks = frags.length ? CC.recordMarks(got.p, recPageFor(c, n - 1)?.p, recPageFor(c, n + 1)?.p, frags) : [];
+    const d = recDoc(c, n);
+    h += `<div class="wtitle"><span class="pg${inPin(n) ? ' pin' : ''}">${esc(recLab(c, n))}</span>${d ? esc(d.title) : (got.r.vol && !c.vol ? `Volume ${esc(got.r.vol)}` : '')}${got.p.inferred ? ' (page number not readable; placed by the pages around it)' : ''}</div>`;
+    if (got.r.pdf) h += `<div class="pdfwrap"><div class="pdfpage${inPin(n) ? ' cited' : ''}" data-n="${n}" data-marks="${esc(JSON.stringify(marks))}"><div class="note" style="padding:12px">Loading page…</div></div></div>`;
     else h += `<div class="text rectext${inPin(n) ? '' : ' near'}">${recText(got.p, marks)}</div>`;
   }
   h += `<div class="more"><button class="chip" id="b-after">Show a later page</button></div>`;
@@ -332,23 +438,29 @@ async function paintPdfPages() {
   if (!els.length) return;
   // 1. Size every page box first, so nothing moves after we scroll.
   const jobs = [];
+  const c = st.cites[st.sel];
+  const paneH = $('#src').clientHeight || 700;
   for (const el of els) {
-    const got = recPageFor(+el.dataset.n); if (!got) continue;
+    const got = recPageFor(c, +el.dataset.n); if (!got) continue;
     const page = await got.r.pdf.getPage(got.p.index);
     if (token !== paintToken) return;
     const base = page.getViewport({ scale: 1 });
-    const vp = page.getViewport({ scale: Math.max(0.5, (el.clientWidth || 700) / base.width) });
-    el.style.height = vp.height + 'px';
+    const avail = (el.parentElement.clientWidth || 700) - 2;
+    const fitW = avail / base.width, fitP = Math.min(fitW, (paneH - 125) / base.height);
+    const scale = st.zoom.mode === 'page' ? fitP : st.zoom.mode === 'width' ? fitW : fitW * st.zoom.f;
+    st.lastRatio = scale / fitW;
+    const vp = page.getViewport({ scale: Math.max(0.2, scale) });
+    el.style.height = vp.height + 'px'; el.style.width = vp.width + 'px';
     jobs.push({ el, got, page, vp });
   }
   // 2. Land on the first cited page, with its ER label just in view.
   const pane = $('#src');
   const target = els.find(x => x.classList.contains('cited'));
-  const label = target && target.previousElementSibling;
+  const label = target && target.parentElement.previousElementSibling;
   const keep = st.keepScroll; st.keepScroll = null;
   if (keep === 'top') pane.scrollTop = 0;
   else if (typeof keep === 'number') pane.scrollTop = keep;
-  else if (label) pane.scrollTop += label.getBoundingClientRect().top - pane.getBoundingClientRect().top - 12;
+  else if (label) { const zb = $('#src .zoombar'); pane.scrollTop += label.getBoundingClientRect().top - pane.getBoundingClientRect().top - 12 - (zb ? zb.offsetHeight : 0); }
   // 3. Paint the cited pages first, then the pages around them.
   jobs.sort((x, y) => y.el.classList.contains('cited') - x.el.classList.contains('cited'));
   let moved = false;
@@ -379,7 +491,7 @@ async function paintPdfPages() {
     if (!moved && el === target && keep == null) {
       moved = true;
       const box = el.querySelector('.hlbox');
-      if (box) {
+      if (box && st.zoom.mode !== 'page') {
         const pr = pane.getBoundingClientRect(), br = box.getBoundingClientRect();
         if (br.bottom > pr.bottom - 40) pane.scrollTop += br.top - pr.top - pr.height / 3;
       }
@@ -388,7 +500,7 @@ async function paintPdfPages() {
 }
 
 /* ---------- Word panel: brief comes from the open document ---------- */
-const P = { docKey: '', lastBlock: -1, rereadAt: 0, busy: false, onSelTimer: null };
+const P = { docKey: '', lastBlock: -1, rereadAt: 0, busy: false, onSelTimer: null, navUntil: 0 };
 const status = msg => { $('#status').textContent = msg || ''; };
 
 // "…/Palomares Opening Brief Draft v21.docx" -> "Palomares Opening Brief Draft" (marks carry over across versions)
@@ -422,13 +534,14 @@ async function readBrief() {
   const keepSel = st.cites[st.sel] && st.cites[st.sel].id;
   setBrief(P.docKey, doc);
   // letters-only keys for matching Word's paragraph text to ours
-  st.blocks.forEach(b => { b.key = letters(b.text.replace(/\u0001\d+\u0002/g, '')); });
+  st.blocks.forEach(b => { const t = b.text.replace(/\u0001\d+\u0002/g, ''); b.key = letters(t); b.akey = alnum(t); });
   if (keepSel) { const c = st.cites.find(x => x.id === keepSel); if (c) st.sel = c.i; }
   P.rereadAt = Date.now();
   status('');
   refreshStats();
 }
 const letters = t => t.toLowerCase().replace(/[^a-z]/g, '');
+const alnum = t => t.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /* Where is the cursor? Paragraph text and the offset of the cursor in it. */
 function cursor() {
@@ -446,8 +559,12 @@ function cursor() {
 function findBlock(paraText, off) {
   const key = letters(paraText.replace(/[\u0000-\u0008\u000b-\u001f]/g, ''));
   if (!key) return null;
-  const hits = [];
-  st.blocks.forEach((b, i) => { if (b.kind !== 'front' && b.key === key) hits.push(i); });
+  // match on letters and digits first (tells "ER-223." from "ER-247."), then on letters alone
+  // in case Word's text carries footnote numbers that ours does not
+  const akey = alnum(paraText.replace(/[\u0000-\u0008\u000b-\u001f]/g, ''));
+  let hits = [];
+  st.blocks.forEach((b, i) => { if (b.kind !== 'front' && b.akey === akey) hits.push(i); });
+  if (!hits.length) st.blocks.forEach((b, i) => { if (b.kind !== 'front' && b.key === key) hits.push(i); });
   if (!hits.length) return null;
   const bi = hits.sort((a, b) => Math.abs(a - P.lastBlock) - Math.abs(b - P.lastBlock))[0];
   const want = letters(paraText.slice(0, off)).length;
@@ -457,9 +574,14 @@ function findBlock(paraText, off) {
     if (t[j] === '\u0001') { j = t.indexOf('\u0002', j); continue; }
     if (/[a-z]/i.test(t[j])) n++;
   }
-  // step over any non-letters right after the last counted letter only if the cursor was past them
-  const trail = paraText.slice(0, off).match(/[^A-Za-z]*$/)[0].length;
-  return { bi, off: Math.min(t.length, j + trail) };
+  // step over the non-letters between the last letter and the cursor, skipping footnote marks on both sides
+  const trail = paraText.slice(0, off).match(/[^A-Za-z]*$/)[0].replace(/[\u0000-\u0008\u000b-\u001f]/g, '');
+  let k = 0;
+  while (k < trail.length && j < t.length) {
+    if (t[j] === '\u0001') { j = t.indexOf('\u0002', j) + 1; continue; }
+    j++; k++;
+  }
+  return { bi, off: Math.min(t.length, j) };
 }
 
 async function onSel() {
@@ -467,6 +589,7 @@ async function onSel() {
   P.busy = true;
   try {
     if (!st.blocks.length) return;
+    if (Date.now() < P.navUntil) { P.navUntil = 0; return; }
     const cur = await cursor();
     let hit = findBlock(cur.para, cur.off);
     if (!hit && Date.now() - P.rereadAt > 3000) { await readBrief(); hit = findBlock(cur.para, cur.off); }
@@ -532,13 +655,25 @@ async function commentInWord(c, note) {
 }
 
 /* ---------- panel rendering ---------- */
+function headerButtons() {
+  const c = st.cites[st.sel], m = c ? mark(c) : {};
+  const hv = $('#hv'), hf = $('#hflag');
+  if (!hv) return;
+  hv.disabled = hf.disabled = !c;
+  hv.textContent = m.s === 'ok' ? '✓ Verified' : 'Mark verified';
+  hv.classList.toggle('on', m.s === 'ok');
+  hf.textContent = m.s === 'flag' ? '⚑ Flagged' : 'Flag';
+  hf.classList.toggle('on', m.s === 'flag');
+  $('#hcite').textContent = c ? c.text : 'No cite selected';
+}
 function refreshStats() {
+  headerButtons();
   const total = st.cites.length, ok = st.cites.filter(c => mark(c).s === 'ok').length, fl = st.cites.filter(c => mark(c).s === 'flag').length;
   $('#n-ok').textContent = ok; $('#n-all').textContent = total;
   $('#bar').style.width = (total ? 100 * ok / total : 0) + '%';
   $('#n-flag').textContent = fl ? ` · ${fl} flagged` : '';
-  const have = st.list.length;
-  $('#loaded').textContent = [have ? `${have} case${have > 1 ? 's' : ''}` : 'no cases', st.records.length ? st.records.map(r => `ER-${r.lo}–${r.hi}`).join(', ') : 'no ER'].join(' · ');
+  const have = st.list.length, ns = Object.keys(st.stats).length;
+  $('#loaded').textContent = [have ? `${have} case${have > 1 ? 's' : ''}` : 'no cases', ns ? `${ns} statute${ns > 1 ? 's' : ''}/rule${ns > 1 ? 's' : ''}` : '', st.records.length ? st.records.map(r => CC.recLabel(r.rec, r.vol, r.lo) + '–' + r.hi).join(', ') : 'no record'].filter(Boolean).join(' · ');
 }
 
 function renderEmptySource() {
@@ -546,6 +681,8 @@ function renderEmptySource() {
   const keys = {};
   st.cites.forEach(c => { if (c.type === 'full' && !srcFor(c)) keys[c.key] = keys[c.key] || c; });
   const miss = Object.values(keys);
+  const sk = {}; st.cites.forEach(c => { if (c.type === 'statute' && c.key && !c.bare && !statFor(c)) sk[c.key] = sk[c.key] || c; });
+  const missS = Object.values(sk);
   $('#src').innerHTML = `<div class="empty">
     <h2>Put the cursor in a cite.</h2>
     <p>The cited page shows here, with the page before and after and the quoted words highlighted. ${st.cites.length} cites found in this brief.</p>
@@ -556,6 +693,7 @@ function renderEmptySource() {
     </ol>
     ${st.skipped.length ? `<p class="note">Not read: ${st.skipped.map(esc).join(', ')}</p>` : ''}
     ${miss.length ? `<details><summary>${miss.length} cited cases with no file yet</summary><ul class="missing">${miss.map(c => `<li>${esc(c.name || '')}${c.name ? ', ' : ''}${esc(c.vol + ' ' + c.rep + ' ' + c.first)}</li>`).join('')}</ul></details>` : ''}
+    ${missS.length ? `<details><summary>${missS.length} cited statutes and rules with no file yet</summary><ul class="missing">${missS.map(c => `<li>${esc(c.text)}</li>`).join('')}</ul></details>` : ''}
     <p class="note">Files are read inside this panel on your Mac. Nothing is uploaded.</p></div>`;
 }
 
@@ -582,7 +720,7 @@ function step(d) {
   for (let n = 0; n < st.cites.length; n++) {
     i += d;
     if (i < 0 || i >= st.cites.length) return;
-    if (inFilter(st.cites[i])) { select(i); selectInWord(st.cites[i]); return; }
+    if (inFilter(st.cites[i])) { select(i); P.navUntil = Date.now() + 1500; selectInWord(st.cites[i]); return; }
   }
 }
 function setMark(s) {
@@ -628,7 +766,7 @@ async function restoreFiles() {
 }
 async function forgetFiles() {
   try { await idbDo('readwrite', s => s.delete(P.docKey)); } catch (e) {}
-  st.list = []; st.srcs = {}; st.records = []; st.recIndex = []; st.walks.clear(); st.skipped = [];
+  st.list = []; st.srcs = {}; st.stats = {}; st.records = []; st.recIndex = []; st.walks.clear(); st.skipped = [];
   renderAll();
   status('Saved files cleared for this brief.');
 }
@@ -636,6 +774,7 @@ async function forgetFiles() {
 /* ---------- wiring ---------- */
 $('#src').addEventListener('click', e => {
   const id = e.target.closest('button')?.id;
+  if (id && /^z-/.test(id)) return zoom(id);
   if (id === 'b-ok') setMark('ok');
   else if (id === 'b-flag') setMark('flag');
   else if (id === 'b-next') step(1);
@@ -655,6 +794,7 @@ $('#src').addEventListener('input', e => {
   m.note = e.target.value; saveMarks();
 });
 $('#prev').onclick = () => step(-1);
+if ($('#hv')) { $('#hv').onclick = () => setMark('ok'); $('#hflag').onclick = () => setMark('flag'); $('#hnext').onclick = () => step(1); }
 $('#next').onclick = () => step(1);
 $('#filter').onchange = () => refreshStats();
 $('#reload').onclick = async () => { await readBrief(); renderAll(); onSel(); };
@@ -666,6 +806,7 @@ document.addEventListener('keydown', e => {
   else if (k === 'k' || k === 'p') { e.preventDefault(); step(-1); }
   else if (k === 'v') { e.preventDefault(); setMark('ok'); }
   else if (k === 'f') { e.preventDefault(); setMark('flag'); }
+  else if ((k === '-' || k === '=' || k === '+' || k === '0') && $('#src .pdfpage')) { e.preventDefault(); zoom(k === '-' ? 'z-out' : k === '0' ? 'z-page' : 'z-in'); }
 });
 const takeFiles = async (files) => { await rememberFiles(files); await addFiles(files, 'source'); };
 $('#in-src').onchange = e => { takeFiles([...e.target.files]); e.target.value = ''; };

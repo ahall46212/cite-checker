@@ -8,27 +8,41 @@ const CC = (() => {
   });
 
   /* Paragraph text from WordprocessingML. Footnote references become \u0001id\u0002. */
-  function paras(xml) {
+  /* Paragraph text from WordprocessingML. Footnote references become \u0001id\u0002.
+     With fmtOut, also collects each paragraph's italic (1), bold (2) and underlined (4) stretches as [start, end, flags]. */
+  function paras(xml, fmtOut) {
     const out = [];
     const re = /<w:p\b[^>]*?(?:\/>|>([\s\S]*?)<\/w:p>)/g;
     let m;
     while ((m = re.exec(xml))) {
       const body = m[1] || '';
-      let t = '';
-      const tr = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:(tab|br|cr)\b[^>]*\/>|<w:footnoteReference\b[^>]*w:id="(\d+)"[^>]*\/>|<w:noBreakHyphen\/>/g;
-      let k, skipMark = false;
-      while ((k = tr.exec(body))) {
-        if (k[1] !== undefined) { if (skipMark) { skipMark = false; continue; } t += dec(k[1]); }
-        else if (k[2]) t += k[2] === 'tab' ? '\t' : ' ';
-        else if (k[3]) { t += '\u0001' + k[3] + '\u0002'; skipMark = /customMarkFollows="(1|true)"/.test(k[0]); }
-        else t += '-';
+      let t = '', skipMark = false;
+      const fmt = [];
+      const runs = /<w:r\b(?:\s[^>]*)?>([\s\S]*?)<\/w:r>/g;
+      let r;
+      while ((r = runs.exec(body))) {
+        const run = r[1];
+        const pr = (run.match(/<w:rPr>([\s\S]*?)<\/w:rPr>/) || [])[1] || '';
+        const on = tag => { const x = pr.match(new RegExp('<w:' + tag + '\\b([^>]*?)\\/?>')); return !!x && !/w:val="(0|false|off|none)"/.test(x[1]); };
+        const f = (on('i') ? 1 : 0) | (on('b') ? 2 : 0) | (on('u') ? 4 : 0);
+        const start = t.length;
+        const tr = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:(tab|br|cr)\b[^>]*\/>|<w:footnoteReference\b[^>]*w:id="(\d+)"[^>]*\/>|<w:noBreakHyphen\s*\/>/g;
+        let k;
+        while ((k = tr.exec(run))) {
+          if (k[1] !== undefined) { if (skipMark) { skipMark = false; continue; } t += dec(k[1]); }
+          else if (k[2]) t += k[2] === 'tab' ? '\t' : ' ';
+          else if (k[3]) { t += '\u0001' + k[3] + '\u0002'; skipMark = /customMarkFollows="(1|true)"/.test(k[0]); }
+          else t += '-';
+        }
+        if (f && t.length > start) fmt.push([start, t.length, f]);
       }
       out.push(t);
+      if (fmtOut) fmtOut.push(fmt);
     }
     return out;
   }
 
-  function footnotes(xml) {
+  function footnotes(xml, fmtMap) {
     const map = {};
     if (!xml) return map;
     const re = /<w:footnote\b([^>]*)>([\s\S]*?)<\/w:footnote>/g;
@@ -36,7 +50,10 @@ const CC = (() => {
     while ((m = re.exec(xml))) {
       const id = (m[1].match(/w:id="(-?\d+)"/) || [])[1];
       if (/w:type="(separator|continuationSeparator|continuationNotice)"/.test(m[1])) continue;
-      map[id] = paras(m[2]).filter(p => p.trim());
+      const fm = [];
+      const ps = paras(m[2], fm);
+      map[id] = ps.filter(p => p.trim());
+      if (fmtMap) fmtMap[id] = fm.filter((x, i) => ps[i].trim());
     }
     return map;
   }
@@ -46,7 +63,8 @@ const CC = (() => {
     const get = n => zip.file(n) ? zip.file(n).async('string') : Promise.resolve(null);
     const [doc, fn] = await Promise.all([get('word/document.xml'), get('word/footnotes.xml')]);
     if (!doc) throw new Error('Not a Word document');
-    return { paras: paras(doc), notes: footnotes(fn) };
+    const fmt = [], notesFmt = {};
+    return { paras: paras(doc, fmt), notes: footnotes(fn, notesFmt), fmt, notesFmt };
   }
 
   /* ---------- Reporters ---------- */
@@ -63,12 +81,12 @@ const CC = (() => {
   const repKey = r => r.replace(/[\s.’']/g, '').toLowerCase();
   const caseKey = (v, r, p) => v + ' ' + repKey(r) + ' ' + p;
 
+  const RECPG = '\\d{1,5}(?!\\d)(?::\\d{1,2}(?:\\s*[–-]\\s*\\d{1,2})?)?(?:\\s*[–-]\\s*\\d{1,5}(?!\\d)(?::\\d{1,2})?)?(?!\\s?-?\\s?(?:SER|FER|ER|ART|ACT|RT|CT)\\b)';
   const RX = {
     full: new RegExp('\\b(\\d{1,4})\\s+(' + REPX + ')\\s+(\\d{1,7})(?:,\\s*(' + PIN + '))?', 'g'),
     short: new RegExp('\\b(\\d{1,4})\\s+(' + REPX + ')\\s+at\\s+(' + PIN.replace('(?:at\\s+)?', '') + ')', 'g'),
     id: /\b([Ii]d\.)(?:,?\s+at\s+(\*?\d+(?:\s*[–-]\s*\*?\d+)?(?:\s*nn?\.\s?\d+)?))?/g,
-    er: /\b(?:(\d{1,2})-)?(ER|SER|FER|CR|RT|CT|AOB)[-\s]?(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?\b/g,
-    stat: /\b(\d{1,2})\s+U\.\s?S\.\s?C\.\s+(?:§§?|sections?)\s*(\d+[A-Za-z]*(?:[.-]\d+[A-Za-z]*)*(?:\([\w]+\))*)/g
+    er: new RegExp('(?<![\\w-])(?:(\\d{1,2})\\s?-?\\s?)?(SER|FER|ER|ART|ACT|RT|CT)(?:-|\\s+)?(' + RECPG + '(?:,\\s*' + RECPG + ')*)', 'g')
   };
 
   function parsePin(s) {
@@ -122,6 +140,8 @@ const CC = (() => {
   function findCites(blocks) {
     const cites = [];
     let last = null;          // last authority (for Id.)
+    let lastStat = null;      // last statute (for bare section numbers)
+    const defCode = defaultCode(blocks);
     const fulls = {};         // vol+rep -> [{first,key,name}]
     let fnNum = 0, fnMap = {};
     blocks.forEach((b, bi) => {
@@ -138,8 +158,12 @@ const CC = (() => {
       for (const m of t.matchAll(RX.short)) push(m, { type: 'short', vol: m[1], rep: m[2], pin: parsePin(m[3]) });
       for (const m of t.matchAll(RX.full)) push(m, { type: 'full', vol: m[1], rep: m[2], first: +m[3], pin: parsePin(m[4]) });
       for (const m of t.matchAll(RX.id)) push(m, { type: 'id', pin: parsePin(m[2]) });
-      for (const m of t.matchAll(RX.er)) push(m, { type: 'record', vol: m[1] || null, rec: m[2], pin: { page: +m[3], end: m[4] ? +m[4] : +m[3] } });
-      for (const m of t.matchAll(RX.stat)) push(m, { type: 'statute', title: m[1], sec: m[2].replace(/[.,]$/, '') });
+      for (const m of t.matchAll(RX.er)) {
+        // drop line numbers ("379:5-10") before reading the pages
+        const pin = parsePin(m[3].replace(/:\d{1,2}(?:\s*[–-]\s*\d{1,2})?/g, ''));
+        if (pin) push(m, { type: 'record', vol: m[1] || null, rec: m[2], pin, lines: /:\d/.test(m[3]) });
+      }
+      statHits(t).forEach(h => { if (!hits.some(x => h.s < x.e && h.e > x.s)) hits.push(h); });
       hits.sort((a, b) => a.s - b.s);
       // "at" short cites written as "Mejia, 69 F.3d at 318" are caught above; extend full cites over "(9th Cir. 1995)".
       hits.forEach((h, k) => {
@@ -181,16 +205,26 @@ const CC = (() => {
           last = c;
         } else if (h.type === 'id') {
           if (last) {
-            Object.assign(c, { ref: last.type, key: last.key, first: last.first, name: last.name, vol: last.vol, rep: last.rep, rec: last.rec, title: last.title, sec: last.sec });
-            if (!c.pin) c.pin = last.pin;
+            Object.assign(c, { ref: last.type, key: last.key, first: last.first, name: last.name, vol: last.vol, rep: last.rep, rec: last.rec, sub: last.sub });
+            if (last.type === 'statute') { c.pin = null; const sm = t.slice(h.e).match(new RegExp('^' + SUB)); if (sm && sm[1]) { c.sub = sm[1].replace(/^[^(]*/, ''); } }
+            else if (!c.pin) c.pin = last.pin;
             c.idOf = last.text;
             c.type = last.type === 'record' ? 'record' : last.type === 'statute' ? 'statute' : 'id';
             if (last.type === 'record') c.vol = last.vol;
           }
         } else if (h.type === 'record') {
-          c.rec = h.rec; c.vol = h.vol; c.pin.ranges = [[c.pin.page, c.pin.end]]; last = c;
+          c.rec = h.rec; c.vol = h.vol; c.lines = h.lines; last = c;
         } else if (h.type === 'statute') {
-          c.title = h.title; c.sec = h.sec; last = c;
+          if (h.bare) {
+            // a bare section number takes the code of the last statute cited, else the brief's stated default
+            const lastBase = lastStat && lastStat.key.replace(/[^:]+$/, '');
+            const near = lastStat && (lastStat.block === bi || (lastStat.key.split(':').pop().split(/[.(]/)[0] === h.bare.split(/[.(]/)[0]));
+            const base = defCode && !near ? defCode : (lastBase || defCode);
+            c.key = base ? base + h.bare : null; c.bare = true;
+            if (!base) c.unresolvedStat = h.bare;
+          } else c.key = h.key;
+          c.sub = h.sub || ''; c.pin = null;
+          last = c; if (c.key) lastStat = c;
         }
         // context: the proposition before the cite (shared by a string of cites), plus this cite's own parentheticals
         const prevEnd = k ? Math.max(hits[k - 1].e, hits[k - 1].tailEnd) : 0;
@@ -248,7 +282,7 @@ const CC = (() => {
 
   function parseSource(name, doc) {
     const ps = doc.paras;
-    const src = { file: name, paras: ps, notes: doc.notes, cites: [], levels: {}, caseName: null, kind: 'case' };
+    const src = { file: name, paras: ps, notes: doc.notes, fmt: doc.fmt || [], notesFmt: doc.notesFmt || {}, cites: [], levels: {}, caseName: null, kind: 'case' };
     const ri = ps.findIndex(p => p.trim() === 'Reporter');
     if (ri >= 0) {
       const line = (ps.slice(ri + 1).find(p => p.trim()) || '');
@@ -294,12 +328,12 @@ const CC = (() => {
       while ((m = mk.exec(p))) {
         // exact star count only
         if (p[m.index + 1 + m[1].length] === '*') continue;
-        if (m.index > last) pieces.push({ t: p.slice(last, m.index), page });
+        if (m.index > last) pieces.push({ t: p.slice(last, m.index), page, po: last });
         page = +m[2];
         pieces.push({ marker: page });
         last = m.index + m[0].length;
       }
-      if (last < p.length) pieces.push({ t: p.slice(last), page });
+      if (last < p.length) pieces.push({ t: p.slice(last), page, po: last });
       out.push(pieces);
     });
     return out;
@@ -381,9 +415,161 @@ const CC = (() => {
   const citeInName = name => new RegExp('(\\d{1,4})\\s+(' + REPX + ')\\s+(\\d+)').test(name.replace(/_/g, ' '));
 
 
+
+  /* ---------- Statutes, rules, constitutions ---------- */
+  // Canonical keys: usc:18:3231, cal:pen:1538.5, frcrp:11, frap:28, fre:403, frcp:12, crc:8.204,
+  // cir9:30-1.6, ussg:2d1.1, uscon:amend:4, uscon:art:3:2, calcon:art:1:13
+  const ROMAN = { i: 1, v: 5, x: 10, l: 50 };
+  const roman = s => { s = s.toLowerCase(); if (/^\d+$/.test(s)) return +s; let n = 0; for (let i = 0; i < s.length; i++) { const a = ROMAN[s[i]], b = ROMAN[s[i + 1]] || 0; n += a < b ? -a : a; } return n; };
+  const ORD = { first: 1, second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6, seventh: 7, eighth: 8, ninth: 9, tenth: 10, eleventh: 11, twelfth: 12, thirteenth: 13, fourteenth: 14, fifteenth: 15 };
+  const CAL = [
+    ['ccp', 'Code\\s+(?:of\\s+)?Civ(?:il|\\.)?\\s*Proc(?:edure|\\.)?', true],
+    ['hs', 'Health\\s*(?:&|and)\\s*Saf(?:ety|\\.)?'], ['wi', 'Welf(?:are|\\.)?\\s*(?:&|and)\\s*Inst(?:itutions|\\.)?'],
+    ['bp', 'Bus(?:iness|\\.)?\\s*(?:&|and)\\s*Prof(?:essions|\\.)?'], ['rt', 'Rev(?:enue|\\.)?\\s*(?:&|and)\\s*Tax(?:ation|\\.)?'],
+    ['fg', 'Fish\\s*(?:&|and)\\s*G(?:ame|\\.)'], ['sh', 'S(?:ts|treets)\\.?\\s*(?:&|and)\\s*H(?:y|ighways)\\.?'],
+    ['pen', 'Pen(?:al|\\.)?'], ['evid', 'Evid(?:ence|\\.)?'], ['veh', 'Veh(?:icle|\\.)?'], ['gov', 'Gov(?:ernment|t?\\.)?'],
+    ['fam', 'Fam(?:ily|\\.)?'], ['prob', 'Prob(?:ate|\\.)?'], ['lab', 'Lab(?:or|\\.)?'], ['ins', 'Ins(?:urance|\\.)?'],
+    ['corp', 'Corp(?:orations|\\.)?'], ['educ', 'Educ?(?:ation|\\.)?'], ['elec', 'Elec(?:tions|\\.)?'], ['wat', 'Wat(?:er|\\.)?'],
+    ['com', 'Com(?:mercial|\\.)?'], ['civ', 'Civ(?:il|\\.)?']
+  ];
+  const SEC = '(\\d+[A-Za-z]?(?:[.-]\\d+[A-Za-z]?)*)';
+  const SUB = '((?:,?\\s*(?:subd(?:ivision|s?\\.)?|para(?:graph|\\.)?|subsec(?:tion|\\.)?|cl(?:ause|\\.)?)\\s*)?(?:\\([A-Za-z0-9]{1,5}\\))+)?';
+  const SIGN = '(?:§§?|[Ss]ections?|[Ss]ecs?\\.)';
+  const calName = CAL.map(([k, p, own]) => `(?<${k}>${p}${own ? '' : '\\s+Code'})`).join('|');
+  const STAT = [
+    { k: 'usc', re: `\\b(\\d{1,2})\\s+U\\.?\\s?S\\.?\\s?C\\.?(?:S\\.?|\\s?A\\.?)?,?\\s*${SIGN}\\s*${SEC}${SUB}`, key: m => `usc:${m[1]}:${m[2].toLowerCase()}`, sub: m => m[3] },
+    { k: 'cal', re: `(?:\\bCal(?:ifornia)?\\.?\\s+)?(?:${calName}),?\\s*${SIGN}\\s*${SEC}${SUB}`, key: m => `cal:${Object.keys(m.groups).find(g => m.groups[g])}:${m[m.length - 2].toLowerCase()}`, sub: m => m[m.length - 1] },
+    { k: 'calrev', re: `\\b${SIGN}\\s*${SEC}${SUB}\\s+of\\s+the\\s+(?:${calName})`, key: m => `cal:${Object.keys(m.groups).find(g => m.groups[g])}:${m[1].toLowerCase()}`, sub: m => m[2] },
+    { k: 'frcrp', re: `\\bFed(?:eral|\\.)?\\s*R(?:ules?|\\.)?\\s*(?:of\\s+)?Crim(?:inal|\\.)?\\s*P(?:roc(?:edure|\\.)?|\\.)?,?\\s*(?:R(?:ule|\\.)?\\s*)?(\\d+(?:\\.\\d+)?)${SUB}`, key: m => `frcrp:${m[1]}`, sub: m => m[2] },
+    { k: 'frap', re: `\\bFed(?:eral|\\.)?\\s*R(?:ules?|\\.)?\\s*(?:of\\s+)?App(?:ellate|\\.)?\\s*P(?:roc(?:edure|\\.)?|\\.)?,?\\s*(?:R(?:ule|\\.)?\\s*)?(\\d+(?:\\.\\d+)?)${SUB}`, key: m => `frap:${m[1]}`, sub: m => m[2] },
+    { k: 'fre', re: `\\bFed(?:eral|\\.)?\\s*R(?:ules?|\\.)?\\s*(?:of\\s+)?Evid(?:ence|\\.)?,?\\s*(?:R(?:ule|\\.)?\\s*)?(\\d+(?:\\.\\d+)?)${SUB}`, key: m => `fre:${m[1]}`, sub: m => m[2] },
+    { k: 'frcp', re: `\\bFed(?:eral|\\.)?\\s*R(?:ules?|\\.)?\\s*(?:of\\s+)?Civ(?:il|\\.)?\\s*P(?:roc(?:edure|\\.)?|\\.)?,?\\s*(?:R(?:ule|\\.)?\\s*)?(\\d+(?:\\.\\d+)?)${SUB}`, key: m => `frcp:${m[1]}`, sub: m => m[2] },
+    { k: 'crc', re: `\\bCal(?:ifornia)?\\.?\\s+Rules\\s+of\\s+Court,?\\s*[Rr]ules?\\s*(\\d{1,2}\\.\\d{1,4})${SUB}`, key: m => `crc:${m[1]}`, sub: m => m[2] },
+    { k: 'crcbare', re: `\\b[Rr]ule\\s+(\\d{1,2}\\.\\d{3,4})${SUB}`, key: m => `crc:${m[1]}`, sub: m => m[2] },
+    { k: 'cir', re: `\\b(?:(\\d{1,2})(?:st|nd|rd|th)|Ninth|First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Tenth|Eleventh)\\s+Cir(?:cuit|\\.)?\\s*R(?:ule|\\.)?\\s*(\\d+(?:-\\d+)*(?:\\.\\d+)*)`, key: m => `cir${m[1] || ORD[m[0].split(/\s/)[0].toLowerCase()]}:${m[2]}`, sub: () => '' },
+    { k: 'ussg', re: `\\bU\\.?\\s?S\\.?\\s?S\\.?\\s?G\\.?(?:\\s+Manual)?,?\\s*§\\s*(\\d[A-Za-z]\\d\\.\\d+)${SUB}`, key: m => `ussg:${m[1].toLowerCase()}`, sub: m => m[2] },
+    { k: 'usamend', re: `\\bU(?:\\.\\s?S\\.?|SCS)\\s+Const(?:itution|\\.)?,?\\s*(?:[Aa]mend(?:ment|\\.)?\\s*([IVXL]+|\\d+)|([IVXL]+|\\d+)(?:st|nd|rd|th)?\\s+Amend(?:ment|\\.)?)`, key: m => `uscon:amend:${roman(m[1] || m[2])}`, sub: () => '' },
+    { k: 'usamend2', re: `\\b(First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth|Eleventh|Twelfth|Thirteenth|Fourteenth|Fifteenth)\\s+Amendment\\s+to\\s+the\\s+(?:United\\s+States|U\\.S\\.|federal)\\s+Constitution`, key: m => `uscon:amend:${ORD[m[1].toLowerCase()]}`, sub: () => '' },
+    { k: 'usart', re: `\\bU(?:\\.\\s?S\\.?|SCS)\\s+Const(?:itution|\\.)?,?\\s*[Aa]rt(?:icle|\\.)?\\s*([IVXL]+|\\d+),?\\s*§\\s*(\\d+)`, key: m => `uscon:art:${roman(m[1])}:${m[2]}`, sub: () => '' },
+    { k: 'calcon', re: `\\bCal(?:ifornia)?\\.?\\s+Const(?:itution|\\.)?,?\\s*[Aa]rt(?:icle|\\.)?\\s*([IVXL]+|\\d+),?\\s*§\\s*(\\d+(?:\\.\\d+)?)${SUB}`, key: m => `calcon:art:${roman(m[1])}:${m[2]}`, sub: m => m[3] }
+  ].map(x => ({ ...x, rx: new RegExp(x.re, 'g') }));
+  // bare "§ 1538.5" / "section 1538.5": filled in from the last code cited or the brief's default code
+  const BARE = new RegExp(`(?<![\\w.])${SIGN}\\s*(\\d+(?:\\.\\d+)*[a-z]?)${SUB}`, 'g');
+  // "§§ 841(a)(1), 846": the later sections of a list
+  const MORE = new RegExp(`^,?\\s*(?:and\\s+)?(\\d+[A-Za-z]?(?:[.-]\\d+[A-Za-z]?)*)${SUB}`);
+
+  function statKey(text) {
+    for (const S of STAT) { S.rx.lastIndex = 0; const m = S.rx.exec(text); if (m) return { key: S.key(m), sub: (S.sub(m) || '').replace(/^[^(]*/, ''), at: m.index, len: m[0].length, k: S.k }; }
+    return null;
+  }
+  function statHits(t, ctx) {
+    const out = [];
+    STAT.forEach(S => {
+      S.rx.lastIndex = 0;
+      for (const m of t.matchAll(S.rx)) {
+        const key = S.key(m), sub = (S.sub(m) || '').replace(/^[^(]*/, '');
+        out.push({ s: m.index, e: m.index + m[0].length, type: 'statute', key, sub, multi: /§§|sections/.test(m[0]) });
+      }
+    });
+    out.sort((a, b) => a.s - b.s);
+    // list continuations
+    out.slice().forEach(h => {
+      if (!h.multi) return;
+      let j = h.e, base = h.key.replace(/[^:]+$/, '');
+      for (let n = 0; n < 12; n++) {
+        const m = t.slice(j).match(MORE); if (!m || !m[1]) break;
+        const lead = m[0].indexOf(m[1]);
+        out.push({ s: j + lead, e: j + m[0].length, type: 'statute', key: base + m[1].toLowerCase(), sub: (m[2] || '').replace(/^[^(]*/, '') });
+        j += m[0].length;
+      }
+    });
+    // bare section numbers
+    for (const m of t.matchAll(BARE)) {
+      const s = m.index, e = s + m[0].length;
+      if (out.some(h => s < h.e && e > h.s)) continue;
+      out.push({ s, e, type: 'statute', bare: m[1].toLowerCase(), sub: (m[2] || '').replace(/^[^(]*/, '') });
+    }
+    return out;
+  }
+  // "Unless otherwise indicated, all statutory references are to the Penal Code."
+  function defaultCode(blocks) {
+    for (const b of blocks) {
+      const m = b.text.match(/(?:statutory|further|section)\s+references\s+(?:are|will\s+be)\s+to\s+the\s+([A-Z][\w.&\s]+?Code|United States Code|Title\s+(\d+))/i);
+      if (m) {
+        if (/United States Code/i.test(m[1])) return null;
+        if (m[2]) return `usc:${m[2]}:`;
+        const k = statKey(m[1] + ' § 1');
+        if (k) return k.key.replace(/[^:]+$/, '');
+      }
+    }
+    return null;
+  }
+
+  // A Lexis statute, rule or constitution file: find its key from the title lines or the file name.
+  function parseStatute(name, doc) {
+    const ps = doc.paras;
+    const head = ps.slice(0, 25).map(p => p.trim()).filter(Boolean);
+    let hit = null;
+    for (const p of head) { hit = statKey(p); if (hit) break; }
+    if (!hit) hit = statKey(name.replace(/_/g, ' ').replace(/\.docx$/i, ''));
+    if (!hit) return null;
+    const current = head.find(p => /current through|current with|are current/i.test(p) && p.length < 300) || '';
+    const title = head.find(p => statKey(p)) || name;
+    // body: from the section heading to the history and notes
+    const secTail = hit.key.split(':').pop();
+    let from = ps.findIndex(p => new RegExp('^\\s*(?:§+\\s*|Rule\\s+|Amendment\\s+|Sec(?:tion|\\.)\\s*)' + secTail.replace(/[.]/g, '\\.') + '\\b', 'i').test(p));
+    if (from < 0) from = Math.max(0, ps.findIndex(p => p.trim() === title) + 1);
+    let to = ps.findIndex((p, i) => i > from && /^(History|Annotations|Notes|Notes to Decisions|Case Notes|Research References|Notes, Comments, and Annotations|Prior Law|Amendments|Derivation|Historical and Statutory Notes|Advisory Committee Notes|Editor'?s Notes|Commentary|Law Revision Commission Comments)\b/i.test(p.trim()));
+    if (to < 0) to = ps.length;
+    return { kind: 'statute', file: name, key: hit.key, title, current, paras: ps, notes: doc.notes, fmt: doc.fmt || [], from, to };
+  }
+  // Which paragraphs hold the cited subdivision, e.g. "(f)(1)"?
+  function subRange(src, sub) {
+    const parts = (sub.match(/\([A-Za-z0-9]+\)/g) || []);
+    if (!parts.length) return null;
+    const ps = src.paras;
+    let i = src.from, end = src.to, found = -1;
+    const lvl = s => /^\(\d+\)$/.test(s) ? 2 : /^\([a-z]{1,2}\)$/.test(s) && !/^\((?:ii|iii|iv|vi|vii|viii|ix|xi)\)$/.test(s) ? 1 : /^\([A-Z]+\)$/.test(s) ? 3 : 4;
+    for (let k = 0; k < parts.length; k++) {
+      const want = parts.slice(k).join('');
+      let hitAt = -1;
+      for (let j = i; j < end; j++) {
+        const t = ps[j].trim();
+        if (t.startsWith(want) || t.startsWith(parts[k])) { hitAt = j; break; }
+      }
+      if (hitAt < 0) break;
+      found = hitAt; i = hitAt;
+      if (ps[hitAt].trim().startsWith(want)) break;
+      // narrow the search to this subdivision
+      const L = lvl(parts[k]);
+      let j = hitAt + 1;
+      for (; j < end; j++) { const m = ps[j].trim().match(/^\([A-Za-z0-9]+\)/); if (m && lvl(m[0]) <= L) break; }
+      end = j; i = hitAt + 1;
+    }
+    if (found < 0) return null;
+    // the subdivision runs until the next marker at the same or a higher level
+    const L = lvl(parts[parts.length - 1]);
+    let stop = found + 1;
+    for (; stop < src.to; stop++) { const m = src.paras[stop].trim().match(/^\([A-Za-z0-9]+\)/); if (m && lvl(m[0]) <= L) break; }
+    return [found, stop];
+  }
+
   /* ---------- Record (ER) ---------- */
   const STAMP = /^\s*(?:\d{1,2}-)?(ER|SER|FER)-(\d+)\s*$/;
   // Text export: each page ends with its stamp alone on a line, e.g. "ER-223".
+  // What record set does a file hold? "2RT.pdf", "1 ACT.pdf", "Reporter's Transcript Vol 2.pdf", "Palomares ER.pdf"
+  function recFromName(name) {
+    const n = name.replace(/_/g, ' ').replace(/\.(pdf|txt)$/i, '');
+    const m = n.match(/(?:^|[^A-Za-z0-9])(?:(\d{1,2})\s*[- ]?\s*)?(SER|FER|ER|ART|ACT|RT|CT)(?![A-Za-z])/);
+    if (m) return { rec: m[2], vol: m[1] || (n.match(/vol(?:ume)?\.?\s*(\d{1,2})/i) || [])[1] || null };
+    const aug = /augment/i.test(n);
+    const vol = (n.match(/vol(?:ume)?\.?\s*(\d{1,2})/i) || [])[1] || null;
+    if (/reporter'?s?\s+transcript/i.test(n)) return { rec: aug ? 'ART' : 'RT', vol };
+    if (/clerk'?s?\s+transcript/i.test(n)) return { rec: aug ? 'ACT' : 'CT', vol };
+    if (/supplemental\s+excerpts/i.test(n)) return { rec: 'SER', vol };
+    if (/excerpts?\s+of\s+record/i.test(n)) return { rec: 'ER', vol };
+    return null;
+  }
   function parseRecordText(name, text) {
     const pages = {};
     let buf = [];
@@ -392,22 +578,91 @@ const CC = (() => {
       if (m) { pages[+m[2]] = { raw: buf.join('\n') }; buf = []; }
       else buf.push(l);
     });
-    return recordFrom(name, pages);
+    const nm = recFromName(name) || {};
+    const stamp = (text.match(STAMP_ANY) || [])[1];
+    return recordFrom(name, pages, stamp || nm.rec || 'ER', nm.vol || null);
   }
+  const STAMP_ANY = /(?:^|\n)\s*(?:\d{1,2}-)?(SER|FER|ER)-\d+\s*(?:\n|$)/;
   // PDF: pageData = [{raw, items:[{s,e,...}], index}] from pdf.js; ER number read from each page's stamp.
   function parseRecordPdf(name, pageData) {
-    const nums = stampPages(pageData.map(p => p.raw));
+    const nm = recFromName(name) || {};
+    // ER-style stamps ("ER-223") if the file has them, otherwise the transcript's printed page numbers
+    const stamped = pageData.filter(p => /(?:^|[^\w-])(?:\d{1,2}-)?(?:SER|FER|ER)-\d{1,5}\b/.test(p.raw)).length;
+    const useStamps = stamped >= Math.max(2, pageData.length * 0.5);
+    let rec = nm.rec;
+    if (useStamps) { const m = pageData.map(p => p.raw.match(/(?:^|[^\w-])(?:\d{1,2}-)?(SER|FER|ER)-\d{1,5}\b/)).find(Boolean); rec = rec || (m && m[1]) || 'ER'; }
+    if (!rec) return null;
+    const nums = useStamps ? stampPages(pageData.map(p => p.raw), rec) : printedPages(pageData, rec);
     const pages = {};
-    pageData.forEach((p, i) => { if (nums[i] != null && !pages[nums[i]]) pages[nums[i]] = p; });
-    return recordFrom(name, pages);
+    let dups = 0;
+    pageData.forEach((p, i) => { const n = nums[i]; if (n == null) return; if (pages[n]) dups++; else pages[n] = p; });
+    const r = recordFrom(name, pages, rec, nm.vol || null);
+    if (r) { r.dups = dups; r.unnumbered = nums.filter(n => n == null).length; }
+    return r;
+  }
+  // Transcript page numbers. Every number standing alone in the top or bottom margin is a candidate.  Documents
+  // inside a clerk's transcript carry their own page numbers too, so the numbering chosen is the one that
+  // explains the most pages in a row across the whole file, not whatever number comes first.
+  function marginNumbers(p, rec) {
+    const w = p.w || 612, h = p.h || 792, its = p.items || [], out = [];
+    const re = new RegExp('^(?:-\\s*)?(?:page\\s*|p\\.\\s*)?((?:\\d{1,2}\\s*-?\\s*)?A?[CR]\\.?T\\.?[\\s-]*)?0*(\\d{1,5})(?:\\s*-)?$', 'i');
+    for (let i = 0; i < its.length; i++) {
+      const a = its[i], y = a.t[5];
+      if (!(y > h * 0.84 || y < h * 0.12)) continue;
+      // join pieces of one stamp that the PDF stores separately ("3" "79")
+      let end = a, k = i;
+      for (;;) {
+        const x = a.t[4];
+        const m = p.raw.slice(a.s, end.e).trim().match(re);
+        const nx = its[k + 1], pv = its[i - 1];
+        const joins = (l, r) => l && r && Math.abs(l.t[5] - r.t[5]) < 2 && r.t[4] - (l.t[4] + l.w) < l.h * 0.35 && r.t[4] >= l.t[4] && /\d$/.test(p.raw.slice(l.s, l.e)) && /^\d/.test(p.raw.slice(r.s, r.e));
+        if (joins(end, nx)) { end = nx; k++; continue; }
+        if (m && x > w * 0.12 && !joins(pv, a)) out.push({ n: +m[2], lab: !!m[1] });
+        break;
+      }
+    }
+    return out;
+  }
+  function printedPages(pageData, rec) {
+    const N = pageData.length, C = pageData.map(p => marginNumbers(p, rec));
+    const count = {};
+    C.forEach((cs, i) => new Set(cs.map(c => c.n - i)).forEach(o => { count[o] = (count[o] || 0) + 1; }));
+    const offs = Object.keys(count).map(Number).filter(o => count[o] >= Math.min(3, N)).sort((a, b) => count[b] - count[a]).slice(0, 60);
+    if (!offs.length) return C.map(() => null);
+    const cost = (i, o) => { const c = C[i].filter(x => x.n - i === o); return c.length ? (c.some(x => x.lab) ? -0.5 : 0) : 1; };
+    let best = offs.map(o => cost(0, o)); const back = [];
+    for (let i = 1; i < N; i++) {
+      const m = best.indexOf(Math.min(...best)), from = [];
+      best = offs.map((o, k) => { const sw = best[m] + 2.5; from[k] = sw < best[k] ? m : k; return Math.min(best[k], sw) + cost(i, o); });
+      back.push(from);
+    }
+    let k = best.indexOf(Math.min(...best)); const path = [k];
+    for (let i = N - 2; i >= 0; i--) { k = back[i][k]; path.unshift(k); }
+    const hit = (i, kk) => C[i].some(x => x.n - i === offs[kk]);
+    // a page whose own number could not be read takes its place in the sequence only between two pages that were read
+    return path.map((kk, i) => {
+      if (hit(i, kk)) return i + offs[kk];
+      let a = i, b = i;
+      while (a >= 0 && path[a] === kk && !hit(a, kk)) a--;
+      while (b < N && path[b] === kk && !hit(b, kk)) b++;
+      if (a < 0 || b >= N || path[a] !== kk || path[b] !== kk) return null;
+      pageData[i].inferred = true;
+      return i + offs[kk];
+    });
   }
   // Build page text from pdf.js text items, breaking lines where the baseline moves.
-  function pdfPageText(items) {
+  function pdfPageText(items, pageW) {
     let raw = '', lastY = null, lastX = null;
     const out = [];
     items.forEach(it => {
       if (!it.str && !it.hasEOL) return;
       const x = it.transform[4], y = it.transform[5], h = Math.abs(it.transform[3]) || 10;
+      // leave out the line-number gutter and reporters' timestamps in the left margin
+      if (pageW) {
+        const s = it.str.trim();
+        if (/^\d{1,2}$/.test(s) && +s <= 28 && x < pageW * 0.13) return;
+        if (/^\d\d:\d\d:\d\d$/.test(s) && x < pageW * 0.22) return;
+      }
       if (lastY !== null) {
         if (Math.abs(y - lastY) > h * 0.5) { if (!raw.endsWith('\n')) raw += '\n'; }
         else if (lastX !== null && x - lastX > h * 0.15 && !/\s$/.test(raw) && !/^\s/.test(it.str)) raw += ' ';
@@ -419,15 +674,16 @@ const CC = (() => {
     });
     return { raw, items: out };
   }
-  function recordFrom(name, pages) {
+  function recordFrom(name, pages, rec, vol) {
     const nums = Object.keys(pages).map(Number);
     if (!nums.length) return null;
-    return { kind: 'record', rec: 'ER', file: name, pages, lo: Math.min(...nums), hi: Math.max(...nums) };
+    return { kind: 'record', rec: rec || 'ER', vol: vol || null, file: name, pages, lo: Math.min(...nums), hi: Math.max(...nums) };
   }
-  function stampPages(pageTexts) {
+  function stampPages(pageTexts, rec) {
     let prev = null;
+    const re = new RegExp('(?:^|[^\\w-])(?:\\d{1,2}-)?' + (rec || '(?:ER|SER|FER)') + '-(\\d{1,5})\\b', 'g');
     return pageTexts.map(t => {
-      const cands = [...t.matchAll(/(?:^|[^\w-])(?:\d{1,2}-)?(?:ER|SER|FER)-(\d{1,5})\b/g)].map(m => +m[1]);
+      const cands = [...t.matchAll(re)].map(m => +m[1]);
       let n = null;
       if (prev !== null && cands.includes(prev + 1)) n = prev + 1;
       else if (cands.length === 1) n = cands[0];
@@ -461,6 +717,8 @@ const CC = (() => {
     return p;
   }
   // Read the ER index so each page can be tied to its document.
+  // "ER-223", "2 RT 379", "ACT 12"
+  const recLabel = (rec, vol, n) => /ER$/.test(rec) ? `${vol ? vol + '-' : ''}${rec}-${n}` : `${vol ? vol + ' ' : ''}${rec} ${n}`;
   function recordIndex(rec) {
     const out = [];
     for (let n = rec.lo; n < rec.lo + 15 && n <= rec.hi; n++) {
@@ -470,6 +728,7 @@ const CC = (() => {
         const s = l.trim();
         if (!s || /^(Document Title|Filing\/?|Court Date|Date|Docket|No\.|Page|INDEX OF EXCERPTS OF RECORD)$/i.test(s) || /^Document Title/i.test(s)) return;
         const m = s.match(/^(.*?)\s*(\d{1,2}\/\d{1,2}\/\d{2,4})\s+(\S+)\s+(?:\d+-)?(?:ER|SER|FER)-(\d+)$/);
+        if (m && !/ER$/.test(rec.rec)) return;
         if (m) { out.push({ title: (pending.join(' ') + ' ' + m[1]).replace(/\s+/g, ' ').trim(), date: m[2], dkt: m[3], start: +m[4] }); pending = []; found++; }
         else pending.push(s);
       });
@@ -514,6 +773,6 @@ const CC = (() => {
     return out;
   }
 
-  return { recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
+  return { recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
 })();
 if (typeof module !== 'undefined') module.exports = CC;
