@@ -33,7 +33,7 @@ function needHTML() {
   if (!st.need.length) return '';
   const one = (q, k) => `<div class="need" data-k="${k}"><b>${esc(q.name)}</b><br>${esc(q.why)}
     ${q.rec ? '' : `<div class="more">${RECS.map(([v, l]) => `<button class="chip" data-rec="${v}">${l}</button>`).join('')}</div>`}
-    ${q.rec ? `<div class="setnum">Open the PDF and pick any page that shows its ${esc(q.rec)} number.<br>PDF page <input id="np-${k}" inputmode="numeric" size="5" aria-label="PDF page"> is ${esc(q.rec)} page <input id="nn-${k}" inputmode="numeric" size="5" aria-label="Printed page number"> <button class="chip" data-num="1">Use</button></div>` : ''}</div>`;
+    ${q.rec ? `<div class="setnum">Open the PDF and pick a page that shows its ${esc(q.rec)} number.  The setting is used up to the next volume.<br>PDF page <input id="np-${k}" inputmode="numeric" size="5" aria-label="PDF page"> is ${esc(q.rec)} page <input id="nn-${k}" inputmode="numeric" size="5" aria-label="Printed page number"> <button class="chip" data-num="1">Use</button><details><summary>What the panel reads at the page edges</summary>${[0.2, 0.5, 0.8].map(f => { const p = q.pd[Math.floor(q.pd.length * f)], t = CC.edgeText(p); return `<p class="note">PDF page ${p.index}. Top: ${esc(t.top || 'nothing')}. Bottom: ${esc(t.bottom || 'nothing')}.</p>`; }).join('')}</details></div>` : ''}</div>`;
   const known = st.need.filter(q => q.rec), other = st.need.filter(q => !q.rec);
   return (known.length ? `<div class="alert">${known.map(q => one(q, st.need.indexOf(q))).join('')}</div>` : '') +
     (other.length ? `<details class="needs"${other.length < 3 ? ' open' : ''}><summary>${other.length} PDF${other.length > 1 ? 's' : ''} not used yet. If one is part of the record, pick which part.</summary>${other.map(q => one(q, st.need.indexOf(q))).join('')}</details>` : '');
@@ -45,7 +45,7 @@ function needClick(e) {
   else {
     const a = parseInt($('#np-' + k).value, 10), n = parseInt($('#nn-' + k).value, 10);
     if (!(a > 0 && n > 0)) { $('#np-' + k).focus(); return true; }
-    set.rec = q.rec; set.off = n - a;
+    set.rec = q.rec; delete set.off; set.marks = (set.marks || []).filter(x => x[0] !== a).concat([[a, n]]);
   }
   saveFileSet(q.name, set);
   st.need.splice(k, 1);
@@ -64,7 +64,10 @@ async function addRecord(f) {
     const pg = await pdf.getPage(i);
     const vp = pg.getViewport({ scale: 1 });
     const tc = await pg.getTextContent();
-    pd.push({ ...CC.pdfPageText(tc.items, vp.width, vp), index: i, w: vp.width, h: vp.height });
+    // page headers and stamps may sit in a layer of annotations over the page
+    let notes = [];
+    try { if ((await pg.getAnnotations()).some(x => x.hasAppearance && !/^(Link|Highlight|Underline|StrikeOut|Squiggly|Ink|Popup)$/.test(x.subtype))) notes = CC.layerText(await pg.getOperatorList(), lib.OPS, vp); } catch (e) {}
+    pd.push({ ...CC.pdfPageText(tc.items, vp.width, vp), notes, index: i, w: vp.width, h: vp.height });
     pg.cleanup();
   }
   return finishRecord(f.name, pd, pdf);
@@ -149,12 +152,15 @@ function srcFor(c) {
 // record pages: same set (ER, SER, RT, CT, ART, ACT), the cited volume's file first
 const setsFor = c => st.records.filter(r => r.rec === (c.rec || 'ER'));
 function recPageFor(c, n) {
-  const sets = setsFor(c), pref = c.vol ? sets.filter(r => r.vol === c.vol) : [];
-  for (const r of [...pref, ...sets]) if (r.pages[n]) return { r, p: r.pages[n] };
+  const sets = setsFor(c), pref = c.vol ? sets.filter(r => r.vol === c.vol) : [], order = [...pref, ...sets];
+  if (c.vol) for (const r of order) { const p = r.byVol && r.byVol[c.vol] && r.byVol[c.vol][n]; if (p) return { r, p }; }
+  for (const r of order) if (r.pages[n]) return { r, p: r.pages[n] };
+  // a number inside a block the reporter put on one page ("Page 1113-1165")
+  for (const r of order) for (const p of r.blocks || []) if (n > p.num && n <= p.through) return { r, p, block: true };
   return null;
 }
 const recDoc = (c, n) => /ER$/.test(c.rec || 'ER') ? st.recIndex.filter(e => e.rec === (c.rec || 'ER') && e.start <= n).slice(-1)[0] : null;
-const recLab = (c, n) => CC.recLabel(c.rec || 'ER', c.vol, n);
+const recLab = (c, n) => { const g = /ER$/.test(c.rec || 'ER') ? null : recPageFor(c, n); return CC.recLabel(c.rec || 'ER', (g && g.p.vol) || c.vol, n); };
 function statFor(c) {
   if (!c.key) return null;
   if (st.stats[c.key]) return st.stats[c.key];
@@ -419,7 +425,7 @@ function zoom(id) {
 function renumber() {
   const c = st.cites[st.sel], r = setsFor(c).find(x => x.manual); if (!r) return;
   saveFileSet(r.file, { rec: r.rec });
-  const pd = Object.values(r.pages).sort((a, b) => a.index - b.index);
+  const pd = r.all;
   st.records = st.records.filter(x => x !== r);
   st.need.push({ name: r.file, pd, pdf: r.pdf, rec: r.rec, why: 'Set the numbering again.' });
   renderSource();
@@ -437,20 +443,25 @@ function recordView(c) {
   const sibs = st.cites.filter(x => x.group === c.group && x.type === 'record' && x !== c && x.rec === c.rec);
   const inSib = p => sibs.some(x => (x.pin.ranges || [[x.pin.page, x.pin.end]]).some(([a, b]) => p >= a && p <= b));
   let h = '';
-  const missing = []; ranges.forEach(([a, b]) => { for (let p = a; p <= b; p++) if (!recPageFor(c, p)) missing.push(p); });
-  if (missing.length) h += `<div class="alert"><b>${missing.map(p => esc(recLab(c, p))).join(', ')} ${missing.length > 1 ? 'are' : 'is'} not in the loaded files.</b> Loaded: ${sets.map(r => esc(CC.recLabel(r.rec, r.vol, r.lo)) + '–' + r.hi).join(', ')}.</div>`;
-  if (c.vol && sets.length && !sets.some(r => r.vol === c.vol) && sets.some(r => r.vol)) h += `<div class="alert">No file for volume ${esc(c.vol)} is loaded. Pages were looked up in the other volumes.</div>`;
-  const dupSet = sets.find(r => r.dups);
-  if (dupSet) h += `<div class="alert">${esc(dupSet.file)} repeats page numbers, so its volumes probably restart at page 1. Load each volume as its own file (1${esc(c.rec)}.pdf, 2${esc(c.rec)}.pdf) so cites go to the right volume.</div>`;
+  const missing = []; ranges.forEach(([a, b]) => { for (let p = a; p <= b && missing.length < 40; p++) if (!recPageFor(c, p)) missing.push(p); });
+  if (missing.length) h += `<div class="alert"><b>${missing.map(p => esc(recLab(c, p))).join(', ')} ${missing.length > 1 ? 'are' : 'is'} not in the loaded files.</b> Loaded: ${sets.map(r => esc(CC.recLabel(r.rec, r.vol, r.lo)) + '–' + r.hi + (r.gaps && r.gaps.length && r.gaps.length < 9 ? ' (no page numbered ' + r.gaps.map(([a, b]) => a === b ? a : a + '–' + b).join(', ') + ')' : '')).join(', ')}.</div>`;
+  if (c.vol && sets.length && !sets.some(r => r.vol === c.vol || (r.byVol && r.byVol[c.vol])) && sets.some(r => r.vol)) h += `<div class="alert">No file for volume ${esc(c.vol)} is loaded. Pages were looked up in the other volumes.</div>`;
+  const hits = []; ranges.forEach(([a, b]) => { for (let n = a; n <= b && hits.length < 200; n++) { const g = recPageFor(c, n); if (g) hits.push({ n, ...g }); } });
+  const wrongVol = c.vol && hits.find(x => x.p.vol && x.p.vol !== c.vol);
+  if (wrongVol) h += `<div class="alert"><b>Page ${wrongVol.n} is in Volume ${esc(wrongVol.p.vol)}, not Volume ${esc(c.vol)}.</b> Check the volume number in the cite.</div>`;
+  const blk = hits.find(x => x.block);
+  if (blk) h += `<div class="alert">There is no separate page ${blk.n}. The transcript puts one page in place of ${blk.p.num}–${blk.p.through}, shown here.</div>`;
+  const dupSet = sets.find(r => r.restart);
+  if (dupSet && !(c.vol && dupSet.byVol && dupSet.byVol[c.vol])) h += `<div class="alert">${esc(dupSet.file)} uses the same page numbers more than once, so its volumes probably restart at page 1.${c.vol ? '' : ' This cite gives no volume number, so check that this is the right one.'}</div>`;
   const docs = [...new Set(ranges.flatMap(([a, b]) => [recDoc(c, a), recDoc(c, b)]).filter(Boolean))];
   if (docs.length > 1) h += `<div class="alert">This cite runs across more than one document: ${docs.map(d => esc(d.title)).join('; ')}.</div>`;
   const man = sets.find(r => r.manual);
-  if (man) h += `<p class="note">${esc(man.file)} is numbered by your setting, not by reading each page. Check the number printed on the page. <button class="chip" id="b-renum">Change</button></p>`;
+  if (man) h += `<p class="note">Some pages of ${esc(man.file)} are numbered by your setting, not by reading them. Check the number printed on the page. <button class="chip" id="b-renum">Change</button></p>`;
   if (c.lines) h += `<p class="note">The cite gives line numbers. Check the lines on the page; the highlight shows quoted words only.</p>`;
   if (c.quotes.length) {
     const pref = c.vol ? sets.filter(r => r.vol === c.vol) : [];
     const scan = (pref.length ? pref : sets).every(r => r.noText);
-    const res = CC.locateRecordQuotes(pref.length ? pref : sets, c.quotes);
+    const res = CC.locateRecordQuotes(pref.length ? pref : sets, c.quotes, c.vol);
     const lab = ps => ps.map(p => esc(recLab(c, p))).join(', ');
     h += `<div class="box"><h3>Quoted language</h3>${res.map(r => {
       const pages = [...new Set(r.frags.flatMap(f => f.pages))].sort((x, y) => x - y);
@@ -468,19 +479,36 @@ function recordView(c) {
     }).join('')}</div>`;
   }
   const extra = st.extra[c.i] || { b: 0, a: 0 };
-  const lo = Math.min(...ranges.map(r => r[0])) - 1 - extra.b, hi = Math.max(...ranges.map(r => r[1])) + 1 + extra.a;
   const frags = c.quotes.flatMap(CC.fragments);
-  const anyPdf = sets.some(r => r.pdf);
-  if (anyPdf) h += zoomBar();
+  if (sets.some(r => r.pdf)) h += zoomBar();
   h += `<div class="more"><button class="chip" id="b-before">Show an earlier page</button></div>`;
-  for (let n = lo; n <= hi; n++) {
-    const got = recPageFor(c, n); if (!got) continue;
-    const marks = frags.length ? CC.recordMarks(got.p, recPageFor(c, n - 1)?.p, recPageFor(c, n + 1)?.p, frags) : [];
-    const d = recDoc(c, n);
-    h += `<div class="wtitle"><span class="pg${inPin(n) ? ' pin' : ''}">${esc(recLab(c, n))}</span>${d ? esc(d.title) : (got.r.vol && !c.vol ? `Volume ${esc(got.r.vol)}` : '')}${got.p.inferred ? ' (page number not readable; placed by the pages around it)' : ''}</div>`;
-    if (got.r.pdf) h += `<div class="pdfwrap"><div class="pdfpage${inPin(n) ? ' cited' : ''}" data-n="${n}" data-marks="${esc(JSON.stringify(marks))}"><div class="note" style="padding:12px">Loading page…</div></div></div>`;
-    else h += `<div class="text rectext${inPin(n) ? '' : ' near'}">${recText(got.p, marks)}</div>`;
-  }
+  // the cited pages, and the pages next to them in the file, whatever their numbers
+  const runs = [];
+  hits.forEach(x => {
+    const list = CC.pageList(x.r), i = list.indexOf(x.p), l = runs[runs.length - 1];
+    if (l && l.r === x.r && i <= l.b + 3 && i >= l.a) { l.b = Math.max(l.b, i); l.on.add(i); }
+    else runs.push({ r: x.r, list, a: i, b: i, on: new Set([i]) });
+  });
+  const near = { near: 'its own number could not be read, so it is placed by the pages around it', cover: 'placed by the page range on the volume cover', set: 'placed by your setting' };
+  st.view = [];
+  runs.forEach((run, k) => {
+    const from = Math.max(0, run.a - 1 - (k ? 0 : extra.b)), to = Math.min(run.list.length - 1, run.b + 1 + (k === runs.length - 1 ? extra.a : 0));
+    // stay inside the file for this volume, but reach into the next file for the neighbouring page
+    const show = []; for (let i = from; i <= to; i++) show.push({ r: run.r, p: run.list[i], on: run.on.has(i) });
+    const first = run.list[run.a].num, last = run.list[run.b].num;
+    if (run.a === 0) { const g = first > 1 && recPageFor({ rec: c.rec }, first - 1); if (g && g.r !== run.r) show.unshift({ ...g, on: false }); }
+    if (run.b === run.list.length - 1) { const g = recPageFor({ rec: c.rec }, last + 1); if (g && g.r !== run.r) show.push({ ...g, on: false }); }
+    show.forEach((x, i) => {
+      const p = x.p, marks = frags.length ? CC.recordMarks(p, show[i - 1] && show[i - 1].p, show[i + 1] && show[i + 1].p, frags) : [];
+      const v = st.view.push(x) - 1, d = p.num != null && recDoc(c, p.num);
+      const label = p.num != null ? CC.recLabel(c.rec || 'ER', p.vol || x.r.vol || (x.on ? c.vol : null), p.num) + (p.through ? '–' + p.through : '') : p.extra ? `${c.rec} ${p.extra}` : 'Unnumbered page';
+      const why = p.clash ? 'the panel placed this page here, but the number printed on it looks different' : p.how ? near[p.how] : '';
+      const note = [d ? d.title : '', why, p.headOff || (p.num == null && p.head && !p.extra) ? `its header reads “${p.head}”` : ''].filter(Boolean).join('; ');
+      h += `<div class="wtitle"><span class="pg${x.on ? ' pin' : ''}">${esc(label)}</span>${esc(note)}</div>`;
+      if (x.r.pdf) h += `<div class="pdfwrap"><div class="pdfpage${x.on ? ' cited' : ''}" data-v="${v}" data-marks="${esc(JSON.stringify(marks))}"><div class="note" style="padding:12px">Loading page…</div></div></div>`;
+      else h += `<div class="text rectext${x.on ? '' : ' near'}">${recText(p, marks)}</div>`;
+    });
+  });
   h += `<div class="more"><button class="chip" id="b-after">Show a later page</button></div>`;
   return h;
 }
@@ -504,7 +532,7 @@ async function paintPdfPages() {
   const c = st.cites[st.sel];
   const paneH = $('#src').clientHeight || 700;
   for (const el of els) {
-    const got = recPageFor(c, +el.dataset.n); if (!got) continue;
+    const got = st.view[+el.dataset.v]; if (!got) continue;
     const page = await got.r.pdf.getPage(got.p.index);
     if (token !== paintToken) return;
     const base = page.getViewport({ scale: 1 });

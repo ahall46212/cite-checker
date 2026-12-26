@@ -274,7 +274,7 @@ const CC = (() => {
       let x = parts[i];
       if (i + 1 < parts.length && /^\[[A-Za-z]/.test(parts[i + 1]) && /[A-Za-z]$/.test(x)) x = x.replace(/\S+$/, '');
       if (i > 0 && /^\[[A-Za-z]/.test(parts[i - 1]) && /^[A-Za-z]/.test(x)) x = x.replace(/^\S+/, '');
-      x = cleanForMatch(x).trim().replace(/^[,.;:]+|[,.;:]+$/g, '').trim();
+      x = cleanMap(x).clean.trim().replace(/^[,.;:—]+|[,.;:—]+$/g, '').trim();
       if (x.split(' ').length >= 2 || x.length >= 10) out.push(x);
     }
     return out;
@@ -356,8 +356,16 @@ const CC = (() => {
       if (skip[j]) continue;
       let ch = raw[j];
       if (/[“”"‘’'`]/.test(ch)) continue;
-      if (/\s/.test(ch)) { if (!sp) { clean += ' '; map.push(j); sp = true; } continue; }
-      if (/[–—‑]/.test(ch)) ch = '-';
+      if (/[\s·]/.test(ch)) { if (!sp) { clean += ' '; map.push(j); sp = true; } continue; }
+      // an em dash and "--" match each other, with or without spaces around them
+      if (ch === '—' || ((ch === '-' || ch === '–') && /[-–]/.test(raw[j + 1] || ''))) {
+        const at = j;
+        while (/[-–—]/.test(raw[j + 1] || '')) j++;
+        if (clean.endsWith(' ')) { clean = clean.slice(0, -1); map.pop(); }
+        if (!clean.endsWith('—')) { clean += '—'; map.push(at); }
+        sp = true; continue;
+      }
+      if (/[–‑]/.test(ch)) ch = '-';
       clean += ch.toLowerCase(); map.push(j); sp = false;
     }
     return { clean, map };
@@ -598,78 +606,242 @@ const CC = (() => {
   }
   const STAMP_ANY = /(?:^|\n)\s*(?:\d{1,2}-)?(SER|FER|ER)-\d+\s*(?:\n|$)/;
   // PDF: pageData = [{raw, items:[{s,e,...}], index}] from pdf.js; ER number read from each page's stamp.
-  // set: what the person told the panel about this file, { rec, off } (off: printed number minus PDF page)
+  // set: what the person told the panel about this file, { rec, marks: [[pdfPage, printedPage], ...] }
   function parseRecordPdf(name, pageData, set) {
     set = set || {};
+    const marks = (set.marks || []).slice().sort((a, b) => a[0] - b[0]);
     const nm = recFromName(name) || recFromText(pageData) || {};
     if (set.rec) { if (set.rec !== nm.rec) nm.vol = null; nm.rec = set.rec; }
     // ER-style stamps ("ER-223") if the file has them, otherwise the transcript's printed page numbers
-    const stamped = pageData.filter(p => /(?:^|[^\w-])(?:\d{1,2}-)?(?:SER|FER|ER)-\d{1,5}\b/.test(p.raw)).length;
-    const useStamps = set.off == null && stamped >= Math.max(2, pageData.length * 0.5);
+    const stamped = pageData.filter(p => /(?:^|[^\w-])(?:\d{1,2}-)?(?:SER|FER|ER)-\d{1,5}\b/.test(withLayer(p))).length;
+    const useStamps = !marks.length && stamped >= Math.max(2, pageData.length * 0.5);
     let rec = nm.rec;
-    if (useStamps) { const m = pageData.map(p => p.raw.match(/(?:^|[^\w-])(?:\d{1,2}-)?(SER|FER|ER)-\d{1,5}\b/)).find(Boolean); rec = rec || (m && m[1]) || 'ER'; }
+    if (useStamps) { const m = pageData.map(p => withLayer(p).match(/(?:^|[^\w-])(?:\d{1,2}-)?(SER|FER|ER)-\d{1,5}\b/)).find(Boolean); rec = rec || (m && m[1]) || 'ER'; }
     if (!rec) return null;
-    const nums = set.off != null ? pageData.map((p, i) => i + 1 + set.off > 0 ? i + 1 + set.off : null) : useStamps ? stampPages(pageData.map(p => p.raw), rec) : printedPages(pageData);
-    const pages = {};
+    pageData.forEach(p => { p.how = null; p.vol = null; });
+    let nums;
+    if (useStamps) nums = stampPages(pageData.map(withLayer), rec);
+    else {
+      findVolumes(pageData, nm.vol);
+      nums = printedPages(pageData, marks);
+    }
+    // pages still unplaced between two placed ones: use the page's own label if it fits there, or the only number left
+    if (!useStamps) for (let i = 0; i < nums.length; i++) {
+      if (nums[i] != null) continue;
+      let e = i; while (e < nums.length && nums[e] == null) e++;
+      const a = i ? nums[i - 1] : null, b = e < nums.length ? nums[e] : null;
+      for (let j = i, low = a; a != null && b != null && b > a && j < e; j++) {
+        const hd = headOf(pageData[j]);
+        if (hd && !(hd.to && hd.to < hd.n) && hd.n > low && hd.n < b) low = nums[j] = hd.n;
+        else if (b - a - 1 === e - i) { nums[j] = a + 1 + j - i; pageData[j].how = 'near'; low = nums[j]; }
+      }
+      i = e;
+    }
+    pageData.forEach((p, i) => {
+      const hd = headOf(p); p.through = null; p.extra = null; p.head = hd ? 'Page ' + hd.n + (hd.to ? '-' + hd.to : '') : null;
+      if (hd && hd.to && hd.to < hd.n && !p.how) { nums[i] = null; p.extra = hd.n + '-' + hd.to; }
+      else if (hd && hd.to > hd.n && nums[i] === hd.n) { const nx = nums.slice(i + 1, i + 4).find(n => n != null); if (nx === undefined || nx > hd.to) p.through = hd.to; }
+      p.headOff = !!hd && nums[i] != null && hd.n !== nums[i];
+      p.num = nums[i];
+    });
+    const pages = {}, byVol = {};
     let dups = 0;
-    pageData.forEach((p, i) => { const n = nums[i]; if (n == null) return; if (pages[n]) dups++; else pages[n] = p; });
+    pageData.forEach((p, i) => {
+      const n = nums[i]; if (n == null) return;
+      if (p.vol) { const v = byVol[p.vol] = byVol[p.vol] || {}; if (!v[n]) v[n] = p; }
+      // a page whose own number was read outranks one placed by its neighbours
+      if (pages[n]) { dups++; if (pages[n].how && !p.how) pages[n] = p; } else pages[n] = p;
+    });
     const r = recordFrom(name, pages, rec, nm.vol || null);
-    if (r) { r.manual = set.off != null; r.noText = pageData.filter(p => p.raw.trim().length < 20).length > pageData.length / 2; r.dups = dups; r.unnumbered = nums.filter(n => n == null).length; }
+    if (!r) return null;
+    r.all = pageData; r.dups = dups; r.restart = dups > Math.max(5, pageData.length * 0.02); r.byVol = byVol; r.blocks = pageData.filter(p => p.through); r.total = pageData.length; r.stamped = useStamps;
+    r.manual = pageData.some(p => p.how === 'set');
+    r.noText = pageData.filter(p => p.raw.trim().length < 20).length > pageData.length / 2;
+    r.unplaced = nums.filter(n => n == null).length;
+    r.map = describeMap(pageData, nums);
+    r.gaps = []; let prev = null;
+    Object.keys(pages).map(Number).sort((a, b) => a - b).forEach(n => { if (prev !== null && n > prev + 1) r.gaps.push([prev + 1, n - 1]); prev = Math.max(n, pages[n].through || n); });
     return r;
   }
-  // Transcript page numbers. Every number standing alone in the top or bottom margin is a candidate.  Documents
-  // inside a clerk's transcript carry their own page numbers too, so the numbering chosen is the one that
-  // explains the most pages in a row across the whole file, not whatever number comes first.
-  function pageNumbersOn(p, whole) {
-    const w = p.w || 612, h = p.h || 792, its = p.items || [], out = [];
-    let k = 0;
-    for (const m of p.raw.matchAll(/(?<![\d.,:\/§$#])(\d{1,6})(?![\d:\/]|[.,]\d)/g)) {
-      const n = +m[1]; if (!n || n > 99999) continue;
-      while (k < its.length && its[k].e <= m.index) k++;
-      const it = its[k]; if (!it) break;
-      const [x, y] = it.u || [it.t[4], h - it.t[5]];
-      if (!whole && !(y < h * 0.17 || y > h * 0.87)) continue;
-      out.push({ n, lab: /(?:[CR]\.?T\.?|page|p\.)[\s-]*$/i.test(p.raw.slice(Math.max(0, m.index - 6), m.index)) });
-    }
+  // Stretches of consecutive pages, in file order: PDF pages, the numbers they carry, and the volume.
+  function describeMap(pd, nums) {
+    const out = [];
+    pd.forEach((p, i) => {
+      const n = nums[i], l = out[out.length - 1];
+      if (l && l.vol === p.vol && (n == null ? l.from == null : l.from != null && l.to + 1 === n)) { l.b = i + 1; l.to = n; if (p.how) l.how[p.how] = (l.how[p.how] || 0) + 1; }
+      else out.push({ a: i + 1, b: i + 1, from: n, to: n, vol: p.vol, how: p.how ? { [p.how]: 1 } : {} });
+    });
     return out;
   }
-  function printedPages(pageData) {
-    const need = Math.max(1, pageData.length * 0.4);
-    for (const whole of [false, true]) {
-      const r = numberPages(pageData, whole);
-      if (r.read >= need) { r.inferred.forEach(i => { pageData[i].inferred = true; }); return r.nums; }
-    }
-    return pageData.map(() => null);
+  /* Volume covers: "VOLUME 15", often with "PAGES 1106 TO 1215". */
+  const WORDNUM = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty'];
+  function volNumber(s) {
+    s = s.toLowerCase();
+    if (/^\d+$/.test(s)) return +s;
+    if (WORDNUM.includes(s)) return WORDNUM.indexOf(s);
+    const m = s.match(/^(twenty|thirty)[- ](\w+)$/);
+    if (m) return (m[1] === 'twenty' ? 20 : 30) + Math.max(0, WORDNUM.indexOf(m[2]));
+    if (s === 'thirty') return 30;
+    return /^[ivxl]+$/.test(s) ? roman(s) : null;
   }
-  function numberPages(pageData, whole) {
-    const N = pageData.length, C = pageData.map(p => pageNumbersOn(p, whole)), inferred = [];
-    const count = {};
-    C.forEach((cs, i) => new Set(cs.map(c => c.n - i)).forEach(o => { count[o] = (count[o] || 0) + 1; }));
-    const offs = Object.keys(count).map(Number).filter(o => count[o] >= Math.min(3, N)).sort((a, b) => count[b] - count[a]).slice(0, 60);
-    if (!offs.length) return { nums: C.map(() => null), read: 0, inferred };
-    const cost = (i, o) => { const c = C[i].filter(x => x.n - i === o); return c.length ? (c.some(x => x.lab) ? -0.5 : 0) : 1; };
-    let best = offs.map(o => cost(0, o)); const back = [];
-    for (let i = 1; i < N; i++) {
-      const m = best.indexOf(Math.min(...best)), from = [];
-      best = offs.map((o, k) => { const sw = best[m] + 2.5; from[k] = sw < best[k] ? m : k; return Math.min(best[k], sw) + cost(i, o); });
-      back.push(from);
+  function findVolumes(pd, fileVol) {
+    const hv = pd.map(headVol);
+    if (hv.filter(Boolean).length > pd.length * 0.5) {
+      let v = null;
+      pd.forEach((p, i) => { const nv = hv[i] || v; p.cover = nv !== v; p.vol = v = nv; p.range = null; });
+      return;
     }
-    let k = best.indexOf(Math.min(...best)); const path = [k];
-    for (let i = N - 2; i >= 0; i--) { k = back[i][k]; path.unshift(k); }
-    const hit = (i, kk) => C[i].some(x => x.n - i === offs[kk]);
-    // a page whose own number could not be read takes its place in the sequence only between two pages that were read
-    let read = 0;
-    const nums = path.map((kk, i) => {
-      if (hit(i, kk)) { read++; return i + offs[kk]; }
-      let a = i, b = i;
-      while (a >= 0 && path[a] === kk && !hit(a, kk)) a--;
-      while (b < N && path[b] === kk && !hit(b, kk)) b++;
-      if (a < 0 || b >= N || path[a] !== kk || path[b] !== kk) return null;
-      inferred.push(i);
-      return i + offs[kk];
+    let vol = fileVol || null;
+    pd.forEach(p => {
+      p.cover = false; p.range = null;
+      const t = p.raw.replace(/\s+/g, ' ');
+      const vs = [...t.matchAll(/\bVOL(?:UME|\.)?\s*(?:NO\.?\s*)?(\d{1,2}|(?:twenty|thirty)[- ]\w+|[A-Za-z]+)\b/gi)].map(m => volNumber(m[1])).filter(v => v > 0 && v < 90);
+      if (new Set(vs).size === 1 && /TRANSCRIPT|COURT OF APPEAL|SUPERIOR COURT/i.test(t) && !/^\s*(?:Q|A)\.?\s/m.test(p.raw)) {
+        const m = t.match(/\bPAGES?:?\s*(\d{1,5})\s*(?:-|–|—|TO|THROUGH|THRU)\s*(\d{1,5})\b/i);
+        // a second sheet of the same cover does not start a new volume
+        if (String(vs[0]) !== vol || !pd.some(q => q.cover && q.vol === vol)) p.cover = true;
+        if (m && +m[2] > +m[1]) p.range = [+m[1], +m[2]];
+        vol = String(vs[0]);
+      }
+      p.vol = vol;
     });
+  }
+  // Numbers printed on a page. By default only those in the top and bottom margins.
+  function pageNumbersOn(p, whole) {
+    const h = p.h || 792, its = p.items || [], out = [];
+    const ok = y => y != null && (whole || y < h * 0.17 || y > h * 0.87);
+    // the line-number column (1, 2, 3 ... down the left side) is never a page number
+    const gutter = new Set(); { let off = 0, want = 1; const g = []; p.raw.split('\n').forEach(l => { const m = l.match(/^[\s·]*(\d{1,2})(?=[\s·]|$)/); if (m && +m[1] === want) { g.push(off + m[0].length - m[1].length); want++; } off += l.length + 1; }); if (want > 6) g.forEach(x => gutter.add(x)); }
+    const scan = (raw, at) => {
+      // plain numbers, "1,175", and numbers a scan misread ("l175", "3O2")
+      for (const m of raw.matchAll(/(?<![A-Za-z0-9.,:\/§$#])(?:(?:RT|CT|page|p)[ -]?)?((?:\d{1,2},\d{3})|[\dlIO|]{1,7})(?![A-Za-z0-9:\/]|[.,]\d)/g)) {
+        if (!/\d/.test(m[1])) continue;
+        if (raw === p.raw && gutter.has(m.index)) continue;
+        const n = +m[1].replace(/,/g, '').replace(/[lI|]/g, '1').replace(/O/g, '0');
+        if (!n || n > 99999 || !ok(at(m.index))) continue;
+        out.push({ n, lab: /(?:[CR]\.?T\.?|page|p\.)[\s-]*\S*$/i.test(raw.slice(Math.max(0, m.index - 6), m.index + m[0].length)) });
+      }
+      // digits printed apart ("1 1 7 5")
+      for (const m of raw.matchAll(/(?<![A-Za-z0-9.,])\d(?: \d){1,4}(?![A-Za-z0-9]|[.,]\d)/g)) if (ok(at(m.index))) out.push({ n: +m[0].replace(/ /g, ''), lab: false });
+    };
+    const at = i => { let a = 0, b = its.length; while (a < b) { const q = (a + b) >> 1; if (its[q].e <= i) a = q + 1; else b = q; } const it = its[a]; return !it ? null : it.u ? it.u[1] : h - it.t[5]; };
+    scan(p.raw, at);
+    (p.notes || []).forEach(x => scan(x.t, () => x.u[1]));
+    return out;
+  }
+  // A printed label: "Page 89", "Page 1113-1165" (one page standing for a block of numbers), "Page 2875-1" (an extra page).
+  function headOf(p) {
+    const h = p.h || 792, edge = y => y < h * 0.17 || y > h * 0.87;
+    const lines = (p.notes || []).filter(x => edge(x.u[1])).map(x => x.t).concat((p.items || []).filter(it => edge(it.u ? it.u[1] : h - it.t[5])).map(it => p.raw.slice(it.s, it.e)));
+    for (const t of lines) { const m = t.match(/^\W*Page\s+(\d{1,5})(?:\s*[-–]\s*(\d{1,5}))?\W*$/i); if (m) return { n: +m[1], to: m[2] ? +m[2] : null }; }
+    return null;
+  }
+  const headVol = p => { const v = [...new Set((p.notes || []).flatMap(x => [...x.t.matchAll(/\bVol(?:ume|\.)?\s*(\d{1,2})\b/gi)].map(m => String(+m[1]))))]; return v.length === 1 ? v[0] : null; };
+  function printedPages(pd, marks) {
+    const a = numberPages(pd, false), b = a.read >= pd.length * 0.6 ? a : numberPages(pd, true);
+    const best = a.read >= b.read * 0.8 ? a : b;
+    const nums = best.nums;
+    best.inferred.forEach(i => { pd[i].how = 'near'; });
+    // blocks between volume covers
+    const cov = pd.map((p, i) => p.cover ? i : -1).filter(i => i >= 0);
+    const blocks = cov.map((s, k) => [s, k + 1 < cov.length ? cov[k + 1] : pd.length]);
+    if (!cov.length || cov[0] > 0) blocks.unshift([0, cov.length ? cov[0] : pd.length]);
+    // a volume whose numbers could not be read, but whose cover states its pages: count back from its last page
+    blocks.forEach(([s, e]) => {
+      const R = pd[s].range; if (!R) return;
+      const read = nums.slice(s, e).filter(n => n != null).length, len = R[1] - R[0] + 1;
+      if (read > (e - s) * 0.2 || e - s - 1 < len || e - s > len + 12) return;
+      for (let i = s; i < e; i++) { const n = R[1] - (e - 1 - i); nums[i] = n >= R[0] && i > s ? n : null; pd[i].how = nums[i] == null ? null : 'cover'; }
+    });
+    // page numbers the person entered: each holds for its own volume, or up to the next one entered
+    marks.forEach(([pg, n], k) => {
+      const i = pg - 1; if (i < 0 || i >= pd.length) return;
+      const [s, e] = blocks.find(([s, e]) => i >= s && i < e);
+      const inBlk = marks.filter(([q]) => q - 1 >= s && q - 1 < e), me = inBlk.findIndex(x => x[0] === pg);
+      const from = me <= 0 ? s : i, to = me + 1 < inBlk.length ? inBlk[me + 1][0] - 1 : e;
+      for (let j = from; j < to; j++) {
+        if (nums[j] != null && !pd[j].how) continue;       // its own number was read
+        const v = n + (j - i);
+        if (v < 1 || pd[j].cover) { nums[j] = null; pd[j].how = null; } else { nums[j] = v; pd[j].how = 'set'; }
+      }
+    });
+    // a page placed by neighbours, cover or setting whose own margin plainly shows other numbers gets a caution
+    pd.forEach((p, i) => { p.clash = false; if (p.how && p.how !== 'near') { const c = pageNumbersOn(p, false).map(x => x.n).filter(x => x > 28); p.clash = c.length > 0 && !c.includes(nums[i]); } });
+    return nums;
+  }
+  /* Each page keeps the number printed on it.  The run of numbers chosen is the one that explains the most pages in
+     a row; runs may start anywhere, so volumes can be missing or out of order.  Long unreadable stretches stay unplaced. */
+  function numberPages(pd, whole) {
+    const N = pd.length, C = pd.map(p => pageNumbersOn(p, whole)), inferred = [];
+    const count = new Map();
+    C.forEach((cs, i) => new Set(cs.map(c => c.n - i)).forEach(o => count.set(o, (count.get(o) || 0) + 1)));
+    const offs = [...count.keys()].filter(o => count.get(o) >= Math.min(3, N)).sort((a, b) => count.get(b) - count.get(a)).slice(0, 250);
+    if (!offs.length) return { nums: C.map(() => null), read: 0, inferred };
+    const K = offs.length, idx = new Map(offs.map((o, k) => [o, k]));   // state K: unplaced
+    const has = C.map((cs, i) => { const m = new Map(); cs.forEach(c => { const k = idx.get(c.n - i); if (k !== undefined) m.set(k, m.get(k) || c.lab); }); return m; });
+    const cost = (i, k) => k === K ? 0.6 : has[i].has(k) ? (has[i].get(k) ? -0.5 : 0) : 1;
+    let best = new Float64Array(K + 1); for (let k = 0; k <= K; k++) best[k] = cost(0, k);
+    const back = [];
+    for (let i = 1; i < N; i++) {
+      let m = 0; for (let k = 1; k <= K; k++) if (best[k] < best[m]) m = k;
+      const from = new Int16Array(K + 1), nx = new Float64Array(K + 1), sw = best[m] + (pd[i].cover ? 0.5 : 2.5);
+      for (let k = 0; k <= K; k++) { if (sw < best[k]) { from[k] = m; nx[k] = sw + cost(i, k); } else { from[k] = k; nx[k] = best[k] + cost(i, k); } }
+      best = nx; back.push(from);
+    }
+    let k = 0; for (let j = 1; j <= K; j++) if (best[j] < best[k]) k = j;
+    const path = new Int16Array(N); path[N - 1] = k;
+    for (let i = N - 2; i >= 0; i--) { k = back[i][k]; path[i] = k; }
+    const nums = Array(N).fill(null); let read = 0;
+    for (let s = 0; s < N;) {
+      let e = s; while (e < N && path[e] === path[s]) e++;
+      const kk = path[s];
+      if (kk !== K) {
+        const hit = []; for (let i = s; i < e; i++) if (has[i].has(kk)) hit.push(i);
+        if (hit.length >= Math.min(3, N) && hit.length >= (e - s) * 0.4) {
+          for (let i = hit[0]; i <= hit[hit.length - 1]; i++) { nums[i] = i + offs[kk]; if (has[i].has(kk)) read++; else if (pd[i].cover) nums[i] = null; else inferred.push(i); }
+        }
+      }
+      s = e;
+    }
     return { nums, read, inferred };
   }
+  // What is printed at the edges of a page, for working out why numbers could not be read.
+  function edgeText(p) {
+    const h = p.h || 792;
+    const y = it => it.u ? it.u[1] : h - it.t[5], g = f => (p.items || []).filter(it => f(y(it))).map(it => p.raw.slice(it.s, it.e)).join(' ').replace(/\s+/g, ' ').trim();
+    return { top: g(v => v < h * 0.17).slice(0, 110), bottom: g(v => v > h * 0.87).slice(-110) };
+  }
+  // Headers, footers and stamps are often annotations laid over the page, which the page text leaves out.
+  // Read them from the drawing instructions: [{ t, u: [x, y] }] with y measured from the top.
+  function layerText(ol, OPS, vp) {
+    const out = [], mul = (a, b) => [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]];
+    const I = [1, 0, 0, 1, 0, 0];
+    let inA = false, m = I, tm = I, lx = 0, ly = 0, stack = [];
+    const arr = x => x && x.length >= 6 ? Array.from(x).slice(0, 6) : I;
+    ol.fnArray.forEach((f, i) => {
+      const a = ol.argsArray[i];
+      if (f === OPS.beginAnnotation) { inA = true; stack = []; m = mul(arr(a[2]), arr(a[3])); tm = I; return; }
+      if (f === OPS.endAnnotation) { inA = false; return; }
+      if (!inA) return;
+      if (f === OPS.save) stack.push(m);
+      else if (f === OPS.restore) m = stack.pop() || m;
+      else if (f === OPS.transform) m = mul(m, arr(a));
+      else if (f === OPS.paintFormXObjectBegin) { stack.push(m); if (a && a[0]) m = mul(m, arr(a[0])); }
+      else if (f === OPS.paintFormXObjectEnd) m = stack.pop() || m;
+      else if (f === OPS.beginText) { tm = I; lx = ly = 0; }
+      else if (f === OPS.setTextMatrix) { tm = arr(a.length === 1 ? a[0] : a); lx = ly = 0; }
+      else if (f === OPS.moveText) { lx += a[0]; ly += a[1]; }
+      else if (f === OPS.showText) {
+        const t = (a[0] || []).map(g => g && typeof g === 'object' ? g.unicode || '' : typeof g === 'number' && g < -200 ? ' ' : '').join('');
+        if (!t.trim()) return;
+        const q = mul(mul(m, tm), [1, 0, 0, 1, lx, ly]), u = vp.convertToViewportPoint(q[4], q[5]);
+        out.push({ t, u });
+      }
+    });
+    // the same header is often stored twice
+    return out.filter((x, i) => !out.slice(0, i).some(y => y.t === x.t && Math.abs(y.u[0] - x.u[0]) < 2 && Math.abs(y.u[1] - x.u[1]) < 2));
+  }
+  const withLayer = p => p.notes && p.notes.length ? p.raw + '\n' + p.notes.map(x => x.t).join('\n') : p.raw;
   // Build page text from pdf.js text items, breaking lines where the baseline moves.
   function pdfPageText(items, pageW, vp) {
     let raw = '', lastY = null, lastX = null;
@@ -719,14 +891,22 @@ const CC = (() => {
   const NOISE = /^(?:\d{1,3}|-\s*\d+\s*-|\d\d:\d\d:\d\d|#:\s*\d+|Page ID(?:\s*#:?\s*\d+)?|Case \d:\d\d-\w\w-\d+.*|(?:\d{1,2}-)?(?:ER|SER|FER)-\d+|.*OFFICIAL COURT REPORTER.*)$/i;
   function recordView(raw) {
     let text = '', off = 0;
-    const map = [];
-    raw.split('\n').forEach(line => {
-      const s = line.trim();
-      if (s && !NOISE.test(s)) {
+    const map = [], lines = raw.split('\n'), gut = [];
+    // the column 1, 2, 3 ... down the left side, counted in order so testimony that opens with a number is kept
+    let want = 1;
+    lines.forEach((l, i) => { const m = l.match(/^[\s·]*(\d{1,2})(?=[\s·]|$)/); if (m && +m[1] === want) { gut[i] = m[0].length; want++; } });
+    const col = want > 8;
+    lines.forEach((line, i) => {
+      const s = line.replace(/·/g, ' ').trim();
+      const inCol = col && gut[i] !== undefined;
+      if (s && (inCol ? line.slice(gut[i]).replace(/[·\s]/g, '') : !NOISE.test(s))) {
         let a = 0, z = line.length;
-        const lead = line.match(/^\s*(?:[1-9]|1\d|2[0-8])\s+(?=[a-z])/); if (lead) a = lead[0].length;
-        const trail = line.match(/\s+(?:[1-9]|1\d|2[0-8])\s*$/); if (trail && trail.index > a) z = trail.index;
-        for (let i = a; i < z; i++) { text += line[i]; map.push(off + i); }
+        if (inCol) a = gut[i];
+        else {
+          const lead = line.match(/^\s*(?:[1-9]|1\d|2[0-8])\s+(?=[a-z])/); if (lead) a = lead[0].length;
+          if (!col) { const trail = line.match(/\s+(?:[1-9]|1\d|2[0-8])\s*$/); if (trail && trail.index > a) z = trail.index; }
+        }
+        for (let k = a; k < z; k++) { text += line[k]; map.push(off + k); }
         text += '\n'; map.push(off + z);
       }
       off += line.length + 1;
@@ -761,22 +941,22 @@ const CC = (() => {
   }
   function recordMatchText(raw) { return recordView(raw).text; }
 
-  function locateRecordQuotes(recs, quotes) {
-    const pages = {};
-    recs.forEach(r => Object.entries(r.pages).forEach(([n, p]) => { pages[+n] = recPage(p).c; }));
-    const nums = Object.keys(pages).map(Number).sort((a, b) => a - b);
+  const pageList = r => r.all || (r.all = Object.keys(r.pages).map(Number).sort((a, b) => a - b).map(n => { r.pages[n].num = n; return r.pages[n]; }));
+  function locateRecordQuotes(recs, quotes, vol) {
+    const seqs = recs.map(r => pageList(r).filter(p => !(r.restart && vol && p.vol) || p.vol === vol).map(recPage));
     return quotes.map(q => ({
       quote: q,
       frags: fragments(q).map(f => {
         const where = [];
-        nums.forEach(n => {
-          if (pages[n].includes(f)) where.push({ page: n });
-          else if (pages[n + 1] !== undefined) {
-            const j = (pages[n] + ' ' + pages[n + 1]).indexOf(f);
-            if (j >= 0 && j < pages[n].length) where.push({ page: n, spans: n + 1 });
+        seqs.forEach(seq => seq.forEach((p, i) => {
+          const nx = seq[i + 1];
+          if (p.c.includes(f)) where.push({ page: p.num ?? null });
+          else if (nx) {
+            const j = (p.c.slice(-f.length - 1) + ' ' + nx.c.slice(0, f.length + 1)).indexOf(f), L = Math.min(p.c.length, f.length + 1);
+            if (j >= 0 && j < L) where.push({ page: p.num ?? null, spans: nx.num ?? null });
           }
-        });
-        return { frag: f, where, pages: where.map(w => w.page) };
+        }));
+        return { frag: f, where, pages: where.map(w => w.page).filter(n => n != null) };
       })
     }));
   }
@@ -794,6 +974,6 @@ const CC = (() => {
     return out;
   }
 
-  return { recFromText, recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
+  return { pageList, layerText, edgeText, recFromText, recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
 })();
 if (typeof module !== 'undefined') module.exports = CC;
