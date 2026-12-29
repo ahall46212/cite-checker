@@ -76,28 +76,39 @@ const CC = (() => {
     "U\\.S\\.\\s?App\\.\\s?LEXIS", "U\\.S\\.\\s?Dist\\.\\s?LEXIS", "Cal\\.\\s?App\\.\\s?(?:Unpub\\.\\s?)?LEXIS", "Cal\\.\\s?LEXIS", "U\\.S\\.\\s?LEXIS", "WL"
   ];
   const REPX = '(?:' + REP.join('|') + ')';
-  const RNG = '\\*?\\d+(?:\\s*[–-]\\s*\\*?\\d+)?(?:\\s*(?:&\\s*)?nn?\\.\\s?\\d+(?:\\s*[–-]\\s*\\d+)?)?';
-  const PIN = '(?:at\\s+)?' + RNG + '(?:(?:,|\\s*&|\\s+and)\\s*' + RNG + '(?![\\d.]*\\s*(?:' + 'U\\.|F\\.|S\\.|Cal|P\\.|WL|L\\.)))*';
+  const RNG0 = '\\*?\\d+(?:\\s*[–-]\\s*\\*?\\d+)?(?:\\s*(?:&\\s*)?nn?\\.\\s?\\d+(?:\\s*[–-]\\s*\\d+)?)?';
+  const PIN0 = '(?:at\\s+)?' + RNG0 + '(?:(?:,|\\s*&|\\s+and)\\s*' + RNG0 + '(?![\\d.]*\\s*(?:' + 'U\\.|F\\.|S\\.|Cal|P\\.|WL|L\\.)))*';
+  // pages, with footnotes in either style: "318 n.4", "482–484", "484, fn. 10", "482 & fn. 9"
+  const NUM = '\\*?\\d+(?:\\s*[–-]\\s*\\*?\\d+)?', NOTE = '(?:nn?|fns?)\\.\\s?\\d+(?:\\s*[–-]\\s*\\d+)?';
+  const RNG = NUM + '(?:,?\\s*(?:&\\s*|and\\s+)?' + NOTE + ')?(?![\\d.]*\\s*(?:U\\.|F\\.|S\\.|Cal|P\\.|WL|L\\.|So\\.|B\\.R))';
+  const PIN = RNG + '(?:(?:,(?:\\s*(?:and|&))?|\\s*&|\\s+and)\\s*' + RNG + ')*';
+  const AT = 'at\\s+(?:pp?\\.\\s*)?';                    // "at 482" or "at p. 482"
   const repKey = r => r.replace(/[\s.’']/g, '').toLowerCase();
   const caseKey = (v, r, p) => v + ' ' + repKey(r) + ' ' + p;
 
   const RECPG = '\\d{1,5}(?!\\d)(?::\\d{1,2}(?:\\s*[–-]\\s*\\d{1,2})?)?(?:\\s*[–-]\\s*\\d{1,5}(?!\\d)(?::\\d{1,2})?)?(?!\\s?-?\\s?(?:SER|FER|ER|ART|ACT|RT|CT)\\b)';
   const RX = {
-    full: new RegExp('\\b(\\d{1,4})\\s+(' + REPX + ')\\s+(\\d{1,7})(?:,\\s*(' + PIN + '))?', 'g'),
-    short: new RegExp('\\b(\\d{1,4})\\s+(' + REPX + ')\\s+at\\s+(' + PIN.replace('(?:at\\s+)?', '') + ')', 'g'),
-    id: /\b([Ii]d\.)(?:,?\s+at\s+(\*?\d+(?:\s*[–-]\s*\*?\d+)?(?:\s*nn?\.\s?\d+)?))?/g,
+    full: new RegExp('\\b(\\d{1,4})\\s+(' + REPX + ')\\s+(\\d{1,7})(?!\\d)(?:,\\s*(?:' + AT + ')?(' + PIN + '))?', 'g'),
+    short: new RegExp('\\b(\\d{1,4})\\s+(' + REPX + '),?\\s+' + AT + '(' + PIN + ')', 'g'),
+    id: new RegExp('\\b([Ii]d\\.|[Ii]bid\\.)(?:,?\\s+' + AT + '(' + PIN + '))?', 'g'),
+    // "Gaston, at p. 482", "Gaston, supra, at pp. 482–484"
+    named: new RegExp('((?:[A-Z][\\w.\'’&-]*)(?:\\s+(?:[A-Z&][\\w.\'’&-]*|of|the|v\\.|and|for|re|de|la|del))*)(,?\\s+supra)?,?\\s+' + AT + '(' + PIN + ')', 'g'),
+    // the same cites as earlier versions read them, to find checkmarks saved then
+    fullOld: new RegExp('^\\d{1,4}\\s+' + REPX + '\\s+\\d{1,7}(?:,\\s*' + PIN0 + ')?'),
+    shortOld: new RegExp('^\\d{1,4}\\s+' + REPX + '\\s+at\\s+' + PIN0.replace('(?:at\\s+)?', '')),
+    idOld: /^[Ii]d\.(?:,?\s+at\s+\*?\d+(?:\s*[–-]\s*\*?\d+)?(?:\s*nn?\.\s?\d+)?)?/,
     er: new RegExp('(?<![\\w-])(?:(\\d{1,2})\\s?-?\\s?)?(SER|FER|ER|ART|ACT|RT|CT)(?:-|\\s+)?(' + RECPG + '(?:,\\s*' + RECPG + ')*)', 'g')
   };
 
   function parsePin(s) {
     if (!s) return null;
-    s = s.replace(/^at\s+/, '');
+    s = s.replace(/^at\s+(?:pp?\.\s*)?/, '');
     const ranges = [];
     let note = null;
     s.split(/,|&|\band\b/).forEach(part => {
-      const fn = part.match(/nn?\.\s?(\d+)/);
+      const fn = part.match(/(?:nn?|fns?)\.\s?(\d+)/);
       if (fn && note === null) note = +fn[1];
-      const nums = (part.replace(/nn?\.\s?[\d–-]+/, '').match(/\d+/g) || []).map(Number);
+      const nums = (part.replace(/(?:nn?|fns?)\.\s?\d+(?:\s*[–-]\s*\d+)?/, '').match(/\d+/g) || []).map(Number);
       if (!nums.length) return;
       let a = nums[0], b = nums[1] ?? a;
       if (nums[1] !== undefined && b < a) { const d = String(b).length; b = +(String(a).slice(0, -d) + String(b)); }
@@ -105,6 +116,27 @@ const CC = (() => {
     });
     if (!ranges.length) return note !== null ? { page: null, end: null, note, ranges } : null;
     return { page: ranges[0][0], end: ranges[0][1], note, ranges, raw: s };
+  }
+
+  // The cited page nearest a spot inside a cite: in "2CT 455–457, 526–528", a click on 526 means 526.
+  function pageAt(c, off) {
+    if (!c.pin || !c.pin.ranges || !c.pin.ranges.length || c.pin.firstOnly) return null;
+    let from;
+    if (c.type === 'record' && !/^[Ii]d\./.test(c.text)) { const m = c.text.match(/(?:SER|FER|ER|ART|ACT|RT|CT)/); from = m ? m.index + m[0].length : 0; }
+    else { from = c.pin.raw ? c.text.lastIndexOf(c.pin.raw) : -1; if (from < 0) { const m = c.text.match(/\bat\s/); if (!m) return null; from = m.index; } }
+    const to = c.type === 'record' || !c.pin.raw ? c.text.length : from + c.pin.raw.length;
+    const toks = [];
+    let last = null;
+    for (const m of c.text.slice(from, to).matchAll(/((?:nn?|fns?)\.\s?|:)?(\d+)/g)) {
+      if (m[1]) continue;                                        // note and line numbers
+      if (/:\d+\s*[–-]\s*$/.test(c.text.slice(from, from + m.index))) continue; // second half of "12:4-9"
+      let n = +m[2];
+      if (last !== null && n < last && /[–-]\s*\*?$/.test(c.text.slice(from, from + m.index))) n = +(String(last).slice(0, -m[2].length) + m[2]);
+      toks.push({ n, s: from + m.index }); last = n;
+    }
+    if (!toks.length) return null;
+    const hit = toks.filter(x => x.s <= off).pop() || toks[0];
+    return hit.n === toks[0].n || !c.pin.ranges.some(([a, b]) => hit.n >= a && hit.n <= b) ? null : hit.n;
   }
 
   /* ---------- Brief: find body start, then cites ---------- */
@@ -140,9 +172,11 @@ const CC = (() => {
   function findCites(blocks) {
     const cites = [];
     let last = null;          // last authority (for Id.)
+    let lastPin = null;       // page of the cite just before (for Ibid. and a bare Id.)
     let lastStat = null;      // last statute (for bare section numbers)
     const defCode = defaultCode(blocks);
     const fulls = {};         // vol+rep -> [{first,key,name}]
+    const names = {};         // short case name -> cases cited so far under it
     let fnNum = 0, fnMap = {};
     blocks.forEach((b, bi) => {
       if (b.kind === 'front') return;
@@ -155,9 +189,9 @@ const CC = (() => {
         if (hits.some(h => s < h.e && e > h.s)) return;
         hits.push({ s, e, ...o });
       };
-      for (const m of t.matchAll(RX.short)) push(m, { type: 'short', vol: m[1], rep: m[2], pin: parsePin(m[3]) });
-      for (const m of t.matchAll(RX.full)) push(m, { type: 'full', vol: m[1], rep: m[2], first: +m[3], pin: parsePin(m[4]) });
-      for (const m of t.matchAll(RX.id)) push(m, { type: 'id', pin: parsePin(m[2]) });
+      for (const m of t.matchAll(RX.short)) { const o = t.slice(m.index).match(RX.shortOld); push(m, { type: 'short', vol: m[1], rep: m[2], pin: parsePin(m[3]), oldText: o && o[0], added: !o }); }
+      for (const m of t.matchAll(RX.full)) push(m, { type: 'full', vol: m[1], rep: m[2], first: +m[3], pin: parsePin(m[4]), oldText: t.slice(m.index).match(RX.fullOld)[0] });
+      for (const m of t.matchAll(RX.id)) push(m, { type: 'id', pin: parsePin(m[2]), oldText: (m[0].match(RX.idOld) || [null])[0], added: /^[Ii]b/.test(m[0]) });
       for (const m of t.matchAll(RX.er)) {
         // drop line numbers ("379:5-10") before reading the pages
         const pin = parsePin(m[3].replace(/:\d{1,2}(?:\s*[–-]\s*\d{1,2})?/g, ''));
@@ -165,20 +199,61 @@ const CC = (() => {
       }
       statHits(t).forEach(h => { if (!hits.some(x => h.s < x.e && h.e > x.s)) hits.push(h); });
       hits.sort((a, b) => a.s - b.s);
+      // California parallel cites, "[142 Cal.Rptr. 681, 573 P.2d 423]", belong to the cite before them
+      for (let k = 0; k < hits.length; k++) {
+        if (hits[k].type !== 'full') continue;
+        const br = t.slice(hits[k].e).match(/^\s*\[[^\[\]]*\]/);
+        if (!br) continue;
+        const end = hits[k].e + br[0].length;
+        if (!hits.some(h => h.type === 'full' && h.s >= hits[k].e && h.e <= end)) continue;
+        for (let j = hits.length - 1; j > k; j--) if (hits[j].s < end) hits.splice(j, 1);
+        hits[k].br = end;
+      }
       // "at" short cites written as "Mejia, 69 F.3d at 318" are caught above; extend full cites over "(9th Cir. 1995)".
       hits.forEach((h, k) => {
+        const prevEnd = k ? hits[k - 1].br || hits[k - 1].e : 0;
         if (h.type === 'full') {
-          const after = t.slice(h.e).match(/^\s*\([^()]*?\d{4}\)/);
+          const yr = /^\s*\([^()]*?\d{4}\)/, was = t.slice(h.s + h.oldText.length).match(yr);
+          if (was) h.oldText += was[0];
+          const after = t.slice(h.e).match(yr);
           if (after) h.e += after[0].length;
-          // case name before the cite: text back to the previous cite or sentence start
-          const prevEnd = k ? hits[k - 1].e : 0;
-          const before = t.slice(prevEnd, h.s).replace(/,\s*$/, '');
-          const nm = before.match(/((?:[A-Z][\w.'’&-]*|v\.|of|the|and|ex rel\.|in re|In re|de|la|del)(?:\s+(?:[A-Z][\w.'’&-]*|v\.|of|the|and|ex rel\.|de|la|del|for|on|by))*)\s*$/);
-          h.name = nm && /v\.|In re/.test(nm[1]) ? nm[1].replace(/^(?:(?:See|Cf\.|But|Accord|E\.g\.|Relying on|Relying|In|Under|Citing|Like|Unlike|And|Also|Compare|With|Following)\s+)+(?=\S+\s+v\.|re\b)/, '').trim() : null;
+          // case name before the cite: text back to the previous cite or sentence start, past "(1978)" and "(Zamudio)"
+          const yrs = t.slice(prevEnd, h.s).replace(/,?\s*$/, '').replace(/\s*\((?:[^()]*\s)?\d{4}\)$/, '');
+          const inner = yrs.match(/\s*\(([A-Z][^()]*)\)$/);
+          const before = inner ? yrs.slice(0, inner.index) : yrs;
+          const nm = before.match(/((?:[A-Z][\w.'’&-]*|v\.|of|the|and|ex rel\.|in re|In re|de|la|del)(?:\s+(?:[A-Z][\w.'’&-]*|v\.|of|the|and|ex rel\.|re|de|la|del|for|on|by))*)\s*$/);
+          h.name = nm && /v\.|In re/.test(nm[1]) ? nm[1].replace(/^(?:(?:See|Cf\.|But|Accord|E\.g\.|Relying on|Relying|In|Under|Citing|Like|Unlike|And|Also|Compare|With|Following)\s+)+(?=(?:\S+\s+)+v\.|re\b)/, '').trim() : null;
+          if (h.name && /^re\s/.test(h.name)) h.name = 'In ' + h.name;
+          if (h.name) {
+            h.from = prevEnd + before.lastIndexOf(h.name);
+            const key = caseKey(h.vol, h.rep, h.first), def = t.slice(h.br || h.e).match(/^\s*\((?:hereafter|hereinafter)?\s*[“"]?([A-Z][^()“”"\d]{1,60}?)[”"]?\)/);
+            nameForms(h.name).concat(inner ? [inner[1]] : [], def ? [def[1]] : []).forEach((f, q) => { const x = nameKey(f); if (x) (names[x] = names[x] || []).push({ key, first: h.first, vol: h.vol, rep: h.rep, name: h.name, bi, at: h.s }); });
+          }
+        } else if (h.type === 'short') {
+          const pre = t.slice(prevEnd, h.s).match(/((?:[A-Z][\w.'’&-]*)(?:\s+(?:[A-Z&][\w.'’&-]*|of|the|v\.|and|for|re))*)(?:,?\s+supra)?,?\s*$/);
+          if (pre && /supra/.test(pre[0])) h.from = prevEnd + pre.index;
         }
       });
+      // cites by name alone: "Gaston, at p. 482", "Gaston, supra, at pp. 482–484"
+      for (const m of t.matchAll(RX.named)) {
+        const words = m[1].split(/\s+/);
+        for (let w = 0; w < words.length; w++) {
+          const nm = words.slice(w).join(' '), s = m.index + m[1].length - m[1].split(/(\s+)/).slice(w * 2).join('').length, e = m.index + m[0].length;
+          const seen = (names[nameKey(nm)] || []).filter(x => x.bi < bi || x.at < s);
+          if (!seen.length || hits.some(h => s < h.e && e > h.s)) continue;
+          const pin = parsePin(m[3]), keys = [...new Map(seen.map(x => [x.key, x])).values()];
+          // the same short name for two cases: take the one whose pages can include this page, the latest cited first
+          const hit = keys.slice().reverse().sort((a, b) => (pin.page >= b.first) - (pin.page >= a.first))[0];
+          hits.push({ s, e, type: 'named', pin, added: true, to: hit, also: keys.filter(x => x !== hit).map(x => x.name) });
+          break;
+        }
+        // "supra" with no full cite before it: still a cite, but there is nothing to open
+        const s = m.index, e = s + m[0].length;
+        if (m[2] && !hits.some(h => s < h.e && e > h.s)) hits.push({ s, e, type: 'named', pin: parsePin(m[3]), added: true, to: null });
+      }
+      hits.sort((a, b) => a.s - b.s);
       hits.forEach(h => {
-        let j = h.e, tail = '';
+        let j = h.br || h.e, tail = '';
         while (true) {
           const m = t.slice(j).match(/^\s*\(/);
           if (!m) break;
@@ -190,6 +265,9 @@ const CC = (() => {
       });
       hits.forEach((h, k) => {
         const c = { block: bi, s: h.s, e: h.e, text: t.slice(h.s, h.e), type: h.type, pin: h.pin, fn: b.kind === 'fn' ? fnMap[b.fnId] : null };
+        // how earlier versions read this cite, so checkmarks saved then still find it
+        c.oldText = h.added ? null : h.oldText || c.text;
+        if (h.from != null && h.from < h.s) c.from = h.from;   // where a click on the case name counts
         if (h.type === 'full') {
           c.vol = h.vol; c.rep = h.rep; c.first = h.first; c.key = caseKey(h.vol, h.rep, h.first); c.name = h.name;
           const vk = h.vol + ' ' + repKey(h.rep);
@@ -203,11 +281,16 @@ const CC = (() => {
           if (cand) { c.key = cand.key; c.first = cand.first; c.name = cand.name; }
           else c.unresolvedVol = vk;
           last = c;
+        } else if (h.type === 'named') {
+          c.type = 'short';
+          if (h.to) Object.assign(c, { key: h.to.key, first: h.to.first, vol: h.to.vol, rep: h.to.rep, name: h.to.name, also: h.also.length ? h.also : null });
+          else c.noFull = true;
+          last = c;
         } else if (h.type === 'id') {
           if (last) {
             Object.assign(c, { ref: last.type, key: last.key, first: last.first, name: last.name, vol: last.vol, rep: last.rep, rec: last.rec, sub: last.sub });
             if (last.type === 'statute') { c.pin = null; const sm = t.slice(h.e).match(new RegExp('^' + SUB)); if (sm && sm[1]) { c.sub = sm[1].replace(/^[^(]*/, ''); } }
-            else if (!c.pin) c.pin = last.pin;
+            else if (!c.pin) c.pin = lastPin || last.pin;
             c.idOf = last.text;
             c.type = last.type === 'record' ? 'record' : last.type === 'statute' ? 'statute' : 'id';
             if (last.type === 'record') c.vol = last.vol;
@@ -226,6 +309,7 @@ const CC = (() => {
           c.sub = h.sub || ''; c.pin = null;
           last = c; if (c.key) lastStat = c;
         }
+        lastPin = c.pin;
         // context: the proposition before the cite (shared by a string of cites), plus this cite's own parentheticals
         const prevEnd = k ? Math.max(hits[k - 1].e, hits[k - 1].tailEnd) : 0;
         const nested = k && h.s < hits[k - 1].tailEnd;
@@ -241,9 +325,19 @@ const CC = (() => {
     return cites;
   }
 
+  // Names a case may go by later: "People v. Gaston" -> Gaston; "In re Steven B." -> Steven B.
+  const COMMON = /^(?:the )?(?:people|united states|united states of america|us|state|commonwealth|california|superior court|state of california|government|in re)$/;
+  const nameKey = s => s.toLowerCase().replace(/[’‘']/g, '').replace(/[.,]/g, '').replace(/\s+/g, ' ').trim();
+  function nameForms(name) {
+    const out = [name], parts = name.replace(/^In re\s+/i, '').split(/\s+v\.\s+/);
+    parts.forEach(p => { const k = nameKey(p); if (k.length > 1 && !COMMON.test(k)) { out.push(p); const w = p.split(/\s+/); if (w.length > 1 && w[0].length > 3 && !/^(?:People|United|State|City|County|Board|Estate|Matter|Department|Bank|First|American|National|California)$/.test(w[0])) out.push(w[0]); } });
+    return out;
+  }
+
   // Does the text between two cites state anything, or is it just signals and a case name?
   function hasWords(s) {
     const x = s.replace(/[\u0001\u0002]\d*/g, ' ')
+      .replace(/\b(?:italics|emphasis|boldface|underscoring|internal|quotation|marks|citations?|brackets?|fns?|footnotes?|omitted|added|removed|deleted|original|alterations?|capitalization|ibid|hereafter|hereinafter|pp?)\b\.?/gi, ' ')
       .replace(/\b(?:see|also|cf|accord|e\.g|but|compare|with|and|citing|quoting|id|at|supra|infra|ex|rel|of|the|in|re|for|on|by|de|la|del|v|nn?)\b\.?/gi, ' ')
       .replace(/\b[A-Z][\w’'.&-]*/g, ' ');
     return /[a-z]{3,}/.test(x);
@@ -453,7 +547,7 @@ const CC = (() => {
     { k: 'fre', re: `\\bFed(?:eral|\\.)?\\s*R(?:ules?|\\.)?\\s*(?:of\\s+)?Evid(?:ence|\\.)?,?\\s*(?:R(?:ule|\\.)?\\s*)?(\\d+(?:\\.\\d+)?)${SUB}`, key: m => `fre:${m[1]}`, sub: m => m[2] },
     { k: 'frcp', re: `\\bFed(?:eral|\\.)?\\s*R(?:ules?|\\.)?\\s*(?:of\\s+)?Civ(?:il|\\.)?\\s*P(?:roc(?:edure|\\.)?|\\.)?,?\\s*(?:R(?:ule|\\.)?\\s*)?(\\d+(?:\\.\\d+)?)${SUB}`, key: m => `frcp:${m[1]}`, sub: m => m[2] },
     { k: 'crc', re: `\\bCal(?:ifornia)?\\.?\\s+Rules\\s+of\\s+Court,?\\s*[Rr]ules?\\s*(\\d{1,2}\\.\\d{1,4})${SUB}`, key: m => `crc:${m[1]}`, sub: m => m[2] },
-    { k: 'crcbare', re: `\\b[Rr]ule\\s+(\\d{1,2}\\.\\d{3,4})${SUB}`, key: m => `crc:${m[1]}`, sub: m => m[2] },
+    { k: 'crcbare', re: `\\b[Rr]ules?\\s+(\\d{1,2}\\.\\d{3,4})${SUB}`, key: m => `crc:${m[1]}`, sub: m => m[2] },
     { k: 'cir', re: `\\b(?:(\\d{1,2})(?:st|nd|rd|th)|Ninth|First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Tenth|Eleventh)\\s+Cir(?:cuit|\\.)?\\s*R(?:ule|\\.)?\\s*(\\d+(?:-\\d+)*(?:\\.\\d+)*)`, key: m => `cir${m[1] || ORD[m[0].split(/\s/)[0].toLowerCase()]}:${m[2]}`, sub: () => '' },
     { k: 'ussg', re: `\\bU\\.?\\s?S\\.?\\s?S\\.?\\s?G\\.?(?:\\s+Manual)?,?\\s*§\\s*(\\d[A-Za-z]\\d\\.\\d+)${SUB}`, key: m => `ussg:${m[1].toLowerCase()}`, sub: m => m[2] },
     { k: 'usamend', re: `\\bU(?:\\.\\s?S\\.?|SCS)\\s+Const(?:itution|\\.)?,?\\s*(?:[Aa]mend(?:ment|\\.)?\\s*([IVXL]+|\\d+)|([IVXL]+|\\d+)(?:st|nd|rd|th)?\\s+Amend(?:ment|\\.)?)`, key: m => `uscon:amend:${roman(m[1] || m[2])}`, sub: () => '' },
@@ -463,8 +557,12 @@ const CC = (() => {
   ].map(x => ({ ...x, rx: new RegExp(x.re, 'g') }));
   // bare "§ 1538.5" / "section 1538.5": filled in from the last code cited or the brief's default code
   const BARE = new RegExp(`(?<![\\w.])${SIGN}\\s*(\\d+(?:\\.\\d+)*[a-z]?)${SUB}`, 'g');
-  // "§§ 841(a)(1), 846": the later sections of a list
-  const MORE = new RegExp(`^,?\\s*(?:and\\s+)?(\\d+[A-Za-z]?(?:[.-]\\d+[A-Za-z]?)*)${SUB}`);
+  // the later items of a list: "§§ 841(a)(1), 846", "rules 8.155(a), 8.224(d), and 8.340(c)".
+  // A number that starts another cite ("69 F.3d", "2RT 14") does not belong to the list.
+  const MORE = new RegExp(`^(?:,\\s*(?:and\\s+|or\\s+|&\\s*)?|\\s+(?:and|or|&)\\s+)(?:(?:§§?|[Rr]ules?|[Ss]ections?)\\s*)?(\\d+[A-Za-z]?(?:[.-]\\d+[A-Za-z]?)*)(?![\\w.]\\w)${SUB}(?!\\s*(?:(?:SER|FER|ER|ART|ACT|RT|CT)\\b|U\\.|F\\.|S\\.|L\\.|P\\.|B\\.R|Cal\\.|WL\\b|C\\.F\\.R|So\\.|[Yy]ears?|[Dd]ays?|[Mm]onths?))`);
+  // which numbers can continue a list of each kind
+  const fits = key => /^crc:/.test(key) ? n => /^\d{1,2}\.\d{1,4}$/.test(n) : /^fre:/.test(key) ? n => /^\d{3,4}$/.test(n) && +n <= 1103 : /^(?:frcrp|frap|frcp):/.test(key) ? n => /^\d{1,2}(?:\.\d)?$/.test(n) : /^(?:cir|uscon|calcon|ussg)/.test(key) ? () => false : () => true;
+  const ofCode = new RegExp(`^\\s+of\\s+the\\s+(?:${calName})`);
 
   function statKey(text) {
     for (const S of STAT) { S.rx.lastIndex = 0; const m = S.rx.exec(text); if (m) return { key: S.key(m), sub: (S.sub(m) || '').replace(/^[^(]*/, ''), at: m.index, len: m[0].length, k: S.k }; }
@@ -476,26 +574,40 @@ const CC = (() => {
       S.rx.lastIndex = 0;
       for (const m of t.matchAll(S.rx)) {
         const key = S.key(m), sub = (S.sub(m) || '').replace(/^[^(]*/, '');
-        out.push({ s: m.index, e: m.index + m[0].length, type: 'statute', key, sub, multi: /§§|sections/.test(m[0]) });
+        out.push({ s: m.index, e: m.index + m[0].length, type: 'statute', key, sub, added: S.k === 'crcbare' && /^[Rr]ules/.test(m[0]), oldMulti: /§§|sections/.test(m[0]), multi: /§§|[Ss]ections|[Rr]ules?\s*\d/.test(m[0]) || /^(?:frcrp|frap|fre|frcp):/.test(key) });
       }
     });
     out.sort((a, b) => a.s - b.s);
     // list continuations
+    const rest = (from, ok, each) => {
+      let j = from;
+      for (let n = 0; n < 20; n++) {
+        const m = t.slice(j).match(MORE); if (!m || !ok(m[1])) break;
+        const s = j + m[0].indexOf(m[1]), e = j + m[0].length;
+        if (out.some(h => s < h.e && e > h.s)) break;
+        each({ s, e, type: 'statute', sub: (m[2] || '').replace(/^[^(]*/, '') }, m[1].toLowerCase()); j = e;
+      }
+      return j;
+    };
     out.slice().forEach(h => {
       if (!h.multi) return;
-      let j = h.e, base = h.key.replace(/[^:]+$/, '');
-      for (let n = 0; n < 12; n++) {
-        const m = t.slice(j).match(MORE); if (!m || !m[1]) break;
-        const lead = m[0].indexOf(m[1]);
-        out.push({ s: j + lead, e: j + m[0].length, type: 'statute', key: base + m[1].toLowerCase(), sub: (m[2] || '').replace(/^[^(]*/, '') });
-        j += m[0].length;
-      }
+      const base = h.key.replace(/[^:]+$/, ''); let prev = h.e; const loose = /^(?:frcrp|frap|fre|frcp):/.test(h.key) && !/[Rr]ules\s/.test(t.slice(h.s, h.e));
+      const good = fits(h.key);
+      let was = h.oldMulti && !h.added;
+      rest(h.e, good, (x, n) => { was = was && /^,?\s*(?:and\s+)?$/.test(t.slice(prev, x.s)); prev = x.e; x.added = !was; if (!loose || /^\s*(?:[,;.)\]]|and\b|or\b|&|$)/.test(t.slice(x.e))) out.push({ ...x, key: base + n }); });
     });
-    // bare section numbers
-    for (const m of t.matchAll(BARE)) {
+    // bare section numbers, and lists of them ("sections 187 and 189 of the Penal Code")
+    for (const m of [...t.matchAll(BARE)]) {
       const s = m.index, e = s + m[0].length;
       if (out.some(h => s < h.e && e > h.s)) continue;
-      out.push({ s, e, type: 'statute', bare: m[1].toLowerCase(), sub: (m[2] || '').replace(/^[^(]*/, '') });
+      const list = [{ s, e, type: 'statute', bare: m[1].toLowerCase(), sub: (m[2] || '').replace(/^[^(]*/, '') }];
+      const end = /^(?:§§|[Ss]ections|[Ss]ecs\.)/.test(m[0]) ? rest(e, () => true, (x, n) => list.push({ ...x, bare: n, added: true })) : e;
+      const of = list.length > 1 && t.slice(end).match(ofCode);
+      if (of) {
+        const base = 'cal:' + Object.keys(of.groups).find(g => of.groups[g]) + ':', l = list[list.length - 1];
+        list.forEach(x => { x.key = base + x.bare; delete x.bare; }); l.e += of[0].length;
+      }
+      out.push(...list);
     }
     return out;
   }
@@ -974,6 +1086,6 @@ const CC = (() => {
     return out;
   }
 
-  return { pageList, layerText, edgeText, recFromText, recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
+  return { pageAt, pageList, layerText, edgeText, recFromText, recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
 })();
 if (typeof module !== 'undefined') module.exports = CC;

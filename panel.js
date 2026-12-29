@@ -2,11 +2,41 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const KEY = 'cc:';
-const st = { briefName: '', blocks: [], cites: [], fnNum: {}, srcs: {}, list: [], stats: {}, sel: -1, marks: {}, extra: {}, walks: new Map(), skipped: [], records: [], recIndex: [], need: [], loading: '', zoom: { mode: 'width', f: 1 } };
+const st = { briefName: '', blocks: [], cites: [], fnNum: {}, srcs: {}, list: [], stats: {}, sel: -1, marks: {}, extra: {}, walks: new Map(), skipped: [], records: [], recIndex: [], need: [], loading: '', focus: null, zoom: { mode: 'width', f: 1 } };
 try { const z = JSON.parse(localStorage.getItem(KEY + 'zoom') || 'null'); if (z && z.mode) st.zoom = z; } catch (e) {}
 
 /* ---------- saved marks (this browser only) ---------- */
-const loadMarks = () => { try { st.marks = JSON.parse(localStorage.getItem(KEY + st.briefName) || '{}'); } catch (e) { st.marks = {}; } };
+// A checkmark belongs to a cite in its own sentence: its text, the words it supports, and what an Id. refers to.
+function sentenceOf(c) {
+  const s = c.text + '|' + c.context.toLowerCase().replace(/[^a-z0-9]/g, '') + '|' + (c.idOf ? c.key || c.idOf : '');
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const x = s.charCodeAt(i); a = Math.imul(a ^ x, 2654435761); b = Math.imul(b ^ x, 1597334677); }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+}
+const loadMarks = () => {
+  let old = {};
+  try { old = JSON.parse(localStorage.getItem(KEY + st.briefName) || '{}'); } catch (e) {}
+  st.marks = {};
+  const bySent = {}, seen = {}, byOld = {}, byId = {};
+  st.cites.forEach(c => {
+    c.x = sentenceOf(c); (bySent[c.x] = bySent[c.x] || []).push(c); byId[c.id] = c;
+    if (c.oldText) { const k = c.oldText.replace(/\s+/g, ' '); seen[k] = (seen[k] || 0) + 1; byOld[k + '#' + seen[k]] = c; }
+  });
+  const taken = new Set(), left = [];
+  Object.entries(old).forEach(([id, m]) => {
+    // saved before checkmarks were tied to sentences: find the cite the old way, once
+    if (!m.x) { const c = byOld[id]; if (c && !taken.has(c)) { taken.add(c); st.marks[c.id] = { ...m, x: c.x }; } else left.push([id, m]); return; }
+    const same = (bySent[m.x] || []).filter(c => !taken.has(c)), c = same.find(c => c.id === id) || same[0];
+    if (c) { taken.add(c); st.marks[c.id] = m; } else left.push([id, m]);
+  });
+  // the sentence was edited: keep a flag or note where the cite still stands, but never carry "verified" over
+  left.forEach(([id, m]) => {
+    const c = byId[id]; if (!c || taken.has(c)) return;
+    taken.add(c);
+    st.marks[c.id] = { ...m, s: m.s === 'ok' ? undefined : m.s, stale: m.s === 'ok' || m.stale, x: c.x };
+  });
+  if (Object.keys(old).length) saveMarks();
+};
 const saveMarks = () => { try { localStorage.setItem(KEY + st.briefName, JSON.stringify(st.marks)); } catch (e) {} };
 
 /* ---------- loading files ---------- */
@@ -260,7 +290,7 @@ function renderWindow(c, s, walk, lo, hi, pins, frags) {
     }));
     let h = '';
     pcs.forEach(x => {
-      if (x.marker != null) { h += `<span class="pg${pins(x.marker) ? ' pin' : ''}">p. ${esc(pgLabel(c, x.marker))}</span>`; if (x.marker >= lo) started = true; return; }
+      if (x.marker != null) { h += `<span data-pg="${x.marker}" class="pg${pins(x.marker) ? ' pin' : ''}">p. ${esc(pgLabel(c, x.marker))}</span>`; if (x.marker >= lo) started = true; return; }
       if (!x.t) return;
       if (!started && x.t.trim() && x.page >= lo) { h += `<span class="pg${pins(x.page) ? ' pin' : ''}">p. ${esc(pgLabel(c, x.page))}${x.page === walk.firstPage ? '' : ', cont.'}</span>`; started = true; }
       const cls = x.page < lo || x.page > hi ? 'out' : pins(x.page) ? 'on' : 'near';
@@ -280,6 +310,7 @@ function renderWindow(c, s, walk, lo, hi, pins, frags) {
 
 function quoteReport(c, s, walk, inPin) {
   if (!c.quotes.length) return '';
+  const lead = st.cites.find(x => x.group === c.group && x.i < c.i && x.key !== c.key);
   const res = CC.locateQuotes(s, walk, c.quotes);
   const rows = res.map(r => {
     const missing = r.frags.filter(f => !f.where.length);
@@ -288,6 +319,7 @@ function quoteReport(c, s, walk, inPin) {
     const off = r.frags.filter(f => f.where.length && !f.pages.some(inPin));
     let tag, msg;
     if (!r.frags.length) { tag = '<span class="tag warn">Check</span>'; msg = 'Too short to match automatically.'; }
+    else if (missing.length === r.frags.length && lead) { tag = '<span class="tag warn">Not here</span>'; msg = `Not in this case. The quote comes before a string of cites, so check it at the first one, ${esc(lead.name || lead.text)}.`; }
     else if (missing.length === r.frags.length) { tag = '<span class="tag bad">Not found</span>'; msg = 'Not found word for word in this case.'; }
     else if (missing.length) { tag = '<span class="tag bad">Partly found</span>'; msg = 'Not found word for word: ' + missing.map(f => `“${esc(f.frag)}”`).join(', ') + '.'; }
     else if (off.length) { tag = '<span class="tag warn">Other page</span>'; msg = `Found on p. ${pages.map(p => esc(pgLabel(c, p))).join(', ')}, not the cited page.`; }
@@ -326,6 +358,8 @@ function renderSource() {
     <button class="btn" id="b-next">Next ›</button>
     <span class="kbd">V verify · F flag · J next · K back</span></div>`;
   if (m.s === 'flag' || m.note) h += `<textarea id="note" placeholder="What needs fixing?">${esc(m.note || '')}</textarea>`;
+  if (m.stale) h += `<div class="alert"><b>Check this one again.</b> It was marked verified, but the sentence around it has changed since then.</div>`;
+  if (c.also) h += `<div class="alert"><b>More than one case goes by this name.</b> This is read as ${esc(c.name)}. The brief also cites ${c.also.map(esc).join('; ')}.</div>`;
   if (c.idOf) h += `<div class="alert" style="background:var(--okbg);border-color:var(--ink)"><b>Id.</b> is read as referring to <b>${esc(c.idOf)}</b>. Confirm that is the immediately preceding authority.</div>`;
   h += `<div class="box"><h3>What the brief says</h3>${propHTML(c)}</div>`;
 
@@ -333,6 +367,8 @@ function renderSource() {
     h += recordView(c);
   } else if (c.type === 'statute') {
     h += statuteView(c, ss);
+  } else if (c.noFull) {
+    h += `<div class="alert"><b>No full cite found before this one.</b> The brief does not give a full cite to this source earlier, so there is nothing to open. If it is not a case, check it by hand.</div>`;
   } else if (!s) {
     const want = c.vol && c.rep ? `${c.vol} ${c.rep}${c.first ? ' ' + c.first : ''}` : c.text;
     h += `<div class="alert">No file loaded for <b>${esc(want)}</b>. Add the Lexis Word file for this case and it will open here.</div>`;
@@ -362,7 +398,7 @@ function renderSource() {
   paintPdfPages();
   $('#src').scrollTop = 0;
   if ($('#src .pdfpage')) return; // PDF pages handle their own scrolling once sized
-  const firstPin = $('#src .stat mark') || $('#subtarget') || $('#src .text mark') || $('#src .rectext:not(.near)') || $('#src .text .pg.pin') || $('#src .wtitle .pg.pin') || $('#src .text .on');
+  const firstPin = (st.focus && $(`#src .text [data-pg="${st.focus}"]`)) || $('#src .stat mark') || $('#subtarget') || $('#src .text mark') || $('#src .rectext:not(.near)') || $('#src .text .pg.pin') || $('#src .wtitle .pg.pin') || $('#src .text .on');
   if (firstPin) firstPin.scrollIntoView({ block: 'center' });
   $('#src').scrollTop = Math.max(0, $('#src').scrollTop - 40);
 }
@@ -546,7 +582,8 @@ async function paintPdfPages() {
   }
   // 2. Land on the first cited page, with its ER label just in view.
   const pane = $('#src');
-  const target = els.find(x => x.classList.contains('cited'));
+  const onFocus = x => { const v = st.view[+x.dataset.v]; return v.on && v.p.num != null && st.focus >= v.p.num && st.focus <= (v.p.through || v.p.num); };
+  const target = (st.focus && els.find(onFocus)) || els.find(x => x.classList.contains('cited'));
   const label = target && target.parentElement.previousElementSibling;
   const keep = st.keepScroll; st.keepScroll = null;
   if (keep === 'top') pane.scrollTop = 0;
@@ -686,10 +723,11 @@ async function onSel() {
     if (!hit && Date.now() - P.rereadAt > 3000) { await readBrief(); hit = findBlock(cur.para, cur.off); }
     if (!hit) { status('This paragraph has changed since the panel read the brief. Click ↻ to re-read it.'); return; }
     P.lastBlock = hit.bi;
-    const inside = st.cites.filter(c => c.block === hit.bi && c.s <= hit.off && hit.off <= c.e).sort((a, b) => (a.e - a.s) - (b.e - b.s));
+    const inside = st.cites.filter(c => c.block === hit.bi && (c.from ?? c.s) <= hit.off && hit.off <= c.e).sort((a, b) => (a.e - a.s) - (b.e - b.s));
     if (!inside.length) { status(st.sel >= 0 ? 'Cursor is not in a cite. Showing the last one.' : 'Put the cursor in a cite.'); return; }
     status('');
-    if (inside[0].i !== st.sel) select(inside[0].i);
+    const f = CC.pageAt(inside[0], hit.off - inside[0].s);
+    if (inside[0].i !== st.sel || f !== st.focus) { st.focus = f; select(inside[0].i, false, true); }
   } catch (e) {
     status('Could not read the cursor position: ' + (e && e.message || e));
   } finally { P.busy = false; }
@@ -795,8 +833,9 @@ function renderAll() {
 }
 
 /* ---------- actions ---------- */
-function select(i) {
+function select(i, scroll, keepFocus) {
   st.sel = i;
+  if (!keepFocus) st.focus = null;
   refreshStats();
   renderSource();
   // panel-only extras on the card
@@ -818,7 +857,7 @@ function step(d) {
 function setMark(s) {
   const c = st.cites[st.sel]; if (!c) return;
   const m = st.marks[c.id] || {};
-  m.s = m.s === s ? undefined : s; m.at = Date.now();
+  m.s = m.s === s ? undefined : s; m.at = Date.now(); m.x = c.x; delete m.stale;
   if (!m.s && !m.note) delete st.marks[c.id]; else st.marks[c.id] = m;
   saveMarks(); select(st.sel);
   if (s === 'flag' && m.s === 'flag') { const n = $('#note'); if (n) n.focus(); }
@@ -886,7 +925,7 @@ $('#src').addEventListener('click', e => {
 $('#src').addEventListener('input', e => {
   if (e.target.id !== 'note') return;
   const c = st.cites[st.sel]; const m = st.marks[c.id] = st.marks[c.id] || {};
-  m.note = e.target.value; saveMarks();
+  m.x = c.x; m.note = e.target.value; saveMarks();
 });
 $('#prev').onclick = () => step(-1);
 if ($('#hv')) { $('#hv').onclick = () => setMark('ok'); $('#hflag').onclick = () => setMark('flag'); $('#hnext').onclick = () => step(1); }
