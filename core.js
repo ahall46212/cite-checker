@@ -86,7 +86,13 @@ const CC = (() => {
   const repKey = r => r.replace(/[\s.’']/g, '').toLowerCase();
   const caseKey = (v, r, p) => v + ' ' + repKey(r) + ' ' + p;
 
-  const RECPG = '\\d{1,5}(?!\\d)(?::\\d{1,2}(?:\\s*[–-]\\s*\\d{1,2})?)?(?:\\s*[–-]\\s*\\d{1,5}(?!\\d)(?::\\d{1,2})?)?(?!\\s?-?\\s?(?:SER|FER|ER|ART|ACT|RT|CT)\\b)';
+  // Record names: "2CT", "3SCT", and the longer forms "3 Supp. CT", "1 Aug. RT", "2 C.T."
+  const REC = 'SER|FER|ER|SCT|SRT|ART|ACT|RT|CT', RECWORD = '(?:[Ss]upp(?:l(?:emental)?)?|[Aa]ug(?:mented)?)\\.?\\s?[CR]\\.?\\s?T(?:\\.|\\b)|[CR]\\.\\s?T\\.';
+  const ORDSFX = '(?:st|nd|rd|d|th)';
+  const recTok = new RegExp('(?:' + REC + '|' + RECWORD + ')');
+  const recOf = s => { const k = s.toUpperCase().replace(/[.\s]/g, ''); return /^SUPP/.test(k) ? 'S' + k.slice(-2) : /^AUG/.test(k) ? 'A' + k.slice(-2) : k; };
+  const recPg = stop => '\\d{1,5}(?!\\d)(?::\\d{1,2}(?:\\s*[–-]\\s*\\d{1,2})?)?(?:\\s*[–-]\\s*\\d{1,5}(?!\\d)(?::\\d{1,2})?)?(?!' + stop + ')';
+  const RECPG = recPg('\\s?-?\\s?(?:(?:' + REC + ')\\b|' + RECWORD + ')|' + ORDSFX + '\\b'), RECPG0 = recPg('\\s?-?\\s?(?:SER|FER|ER|ART|ACT|RT|CT)\\b');
   const RX = {
     full: new RegExp('\\b(\\d{1,4})\\s+(' + REPX + ')\\s+(\\d{1,7})(?!\\d)(?:,\\s*(?:' + AT + ')?(' + PIN + '))?', 'g'),
     short: new RegExp('\\b(\\d{1,4})\\s+(' + REPX + '),?\\s+' + AT + '(' + PIN + ')', 'g'),
@@ -97,7 +103,8 @@ const CC = (() => {
     fullOld: new RegExp('^\\d{1,4}\\s+' + REPX + '\\s+\\d{1,7}(?:,\\s*' + PIN0 + ')?'),
     shortOld: new RegExp('^\\d{1,4}\\s+' + REPX + '\\s+at\\s+' + PIN0.replace('(?:at\\s+)?', '')),
     idOld: /^[Ii]d\.(?:,?\s+at\s+\*?\d+(?:\s*[–-]\s*\*?\d+)?(?:\s*nn?\.\s?\d+)?)?/,
-    er: new RegExp('(?<![\\w-])(?:(\\d{1,2})\\s?-?\\s?)?(SER|FER|ER|ART|ACT|RT|CT)(?:-|\\s+)?(' + RECPG + '(?:,\\s*' + RECPG + ')*)', 'g')
+    er: new RegExp('(?<![\\w-])(?:(\\d{1,2})' + ORDSFX + '?\\s?-?\\s?)?(' + REC + '|' + RECWORD + ')(?:-|\\s+)?(' + RECPG + '(?:,\\s*' + RECPG + ')*)', 'g'),
+    erOld: new RegExp('(?<![\\w-])(?:(\\d{1,2})\\s?-?\\s?)?(SER|FER|ER|ART|ACT|RT|CT)(?:-|\\s+)?(' + RECPG0 + '(?:,\\s*' + RECPG0 + ')*)', 'g')
   };
 
   function parsePin(s) {
@@ -122,7 +129,7 @@ const CC = (() => {
   function pageAt(c, off) {
     if (!c.pin || !c.pin.ranges || !c.pin.ranges.length || c.pin.firstOnly) return null;
     let from;
-    if (c.type === 'record' && !/^[Ii]d\./.test(c.text)) { const m = c.text.match(/(?:SER|FER|ER|ART|ACT|RT|CT)/); from = m ? m.index + m[0].length : 0; }
+    if (c.type === 'record' && !/^[Ii]d\./.test(c.text)) { const m = c.text.match(recTok); from = m ? m.index + m[0].length : 0; }
     else { from = c.pin.raw ? c.text.lastIndexOf(c.pin.raw) : -1; if (from < 0) { const m = c.text.match(/\bat\s/); if (!m) return null; from = m.index; } }
     const to = c.type === 'record' || !c.pin.raw ? c.text.length : from + c.pin.raw.length;
     const toks = [];
@@ -192,10 +199,12 @@ const CC = (() => {
       for (const m of t.matchAll(RX.short)) { const o = t.slice(m.index).match(RX.shortOld); push(m, { type: 'short', vol: m[1], rep: m[2], pin: parsePin(m[3]), oldText: o && o[0], added: !o }); }
       for (const m of t.matchAll(RX.full)) push(m, { type: 'full', vol: m[1], rep: m[2], first: +m[3], pin: parsePin(m[4]), oldText: t.slice(m.index).match(RX.fullOld)[0] });
       for (const m of t.matchAll(RX.id)) push(m, { type: 'id', pin: parsePin(m[2]), oldText: (m[0].match(RX.idOld) || [null])[0], added: /^[Ii]b/.test(m[0]) });
+      const erWas = [...t.matchAll(RX.erOld)];
       for (const m of t.matchAll(RX.er)) {
         // drop line numbers ("379:5-10") before reading the pages
         const pin = parsePin(m[3].replace(/:\d{1,2}(?:\s*[–-]\s*\d{1,2})?/g, ''));
-        if (pin) push(m, { type: 'record', vol: m[1] || null, rec: m[2], pin, lines: /:\d/.test(m[3]) });
+        const was = erWas.find(o => o.index >= m.index && o.index < m.index + m[0].length);
+        if (pin) push(m, { type: 'record', vol: m[1] || null, rec: recOf(m[2]), pin, lines: /:\d/.test(m[3]), oldText: was && was[0], added: !was });
       }
       statHits(t).forEach(h => { if (!hits.some(x => h.s < x.e && h.e > x.s)) hits.push(h); });
       hits.sort((a, b) => a.s - b.s);
@@ -559,7 +568,7 @@ const CC = (() => {
   const BARE = new RegExp(`(?<![\\w.])${SIGN}\\s*(\\d+(?:\\.\\d+)*[a-z]?)${SUB}`, 'g');
   // the later items of a list: "§§ 841(a)(1), 846", "rules 8.155(a), 8.224(d), and 8.340(c)".
   // A number that starts another cite ("69 F.3d", "2RT 14") does not belong to the list.
-  const MORE = new RegExp(`^(?:,\\s*(?:and\\s+|or\\s+|&\\s*)?|\\s+(?:and|or|&)\\s+)(?:(?:§§?|[Rr]ules?|[Ss]ections?)\\s*)?(\\d+[A-Za-z]?(?:[.-]\\d+[A-Za-z]?)*)(?![\\w.]\\w)${SUB}(?!\\s*(?:(?:SER|FER|ER|ART|ACT|RT|CT)\\b|U\\.|F\\.|S\\.|L\\.|P\\.|B\\.R|Cal\\.|WL\\b|C\\.F\\.R|So\\.|[Yy]ears?|[Dd]ays?|[Mm]onths?))`);
+  const MORE = new RegExp(`^(?:,\\s*(?:and\\s+|or\\s+|&\\s*)?|\\s+(?:and|or|&)\\s+)(?:(?:§§?|[Rr]ules?|[Ss]ections?)\\s*)?(\\d+[A-Za-z]?(?:[.-]\\d+[A-Za-z]?)*)(?![\\w.]\\w)${SUB}(?!\\s*(?:(?:SER|FER|ER|SCT|SRT|ART|ACT|RT|CT|Supp|Aug)\\b|U\\.|F\\.|S\\.|L\\.|P\\.|B\\.R|Cal\\.|WL\\b|C\\.F\\.R|So\\.|[Yy]ears?|[Dd]ays?|[Mm]onths?))`);
   // which numbers can continue a list of each kind
   const fits = key => /^crc:/.test(key) ? n => /^\d{1,2}\.\d{1,4}$/.test(n) : /^fre:/.test(key) ? n => /^\d{3,4}$/.test(n) && +n <= 1103 : /^(?:frcrp|frap|frcp):/.test(key) ? n => /^\d{1,2}(?:\.\d)?$/.test(n) : /^(?:cir|uscon|calcon|ussg)/.test(key) ? () => false : () => true;
   const ofCode = new RegExp(`^\\s+of\\s+the\\s+(?:${calName})`);
@@ -677,13 +686,27 @@ const CC = (() => {
   /* ---------- Record (ER) ---------- */
   const STAMP = /^\s*(?:\d{1,2}-)?(ER|SER|FER)-(\d+)\s*$/;
   // Text export: each page ends with its stamp alone on a line, e.g. "ER-223".
+  const ORDWORD = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+  const SUPCOVER = new RegExp('(?:\\b(' + ORDWORD.join('|') + '|\\d{1,2}(?:ST|ND|RD|D|TH))\\s+)?\\b(?:SUPPLEMENTAL|AUGMENTED)\\s+(CLERK|REPORTER)|\\b(CLERK|REPORTER)\'?S?\'?\\s+SUPPLEMENTAL\\s+TRANSCRIPT', 'i');
   // What record set does a file hold? "2RT.pdf", "1 ACT.pdf", "Reporter's Transcript Vol 2.pdf", "Palomares ER.pdf"
   function recFromName(name) {
     const n = name.replace(/_/g, ' ').replace(/[’‘]/g, "'").replace(/\.(pdf|txt)$/i, '').replace(/\bR\.T\.?(?=\W|$)/g, 'RT').replace(/\bC\.T\.?(?=\W|$)/g, 'CT');
-    const bare = n.replace(/\d+\s*(?:-|–|to|through|&|and)\s*\d+\s*(?=A?[RC]Ts?\b)/, ' ');
-    const range = /\d\s*(?:-|–|to|through|&|and)\s*\d{1,2}\s*A?[RC]Ts?\b/i.test(n) || /vols?(?:umes?)?\.?\s*\d{1,2}\s*(?:-|–|to|through|&|and)\s*\d/i.test(n);
+    const bare = n.replace(/\d+\s*(?:-|–|to|through|&|and)\s*\d+\s*(?=[AS]?[RC]Ts?\b)/, ' ');
+    const range = /\d\s*(?:-|–|to|through|&|and)\s*\d{1,2}\s*[AS]?[RC]Ts?\b/i.test(n) || /vols?(?:umes?)?\.?\s*\d{1,2}\s*(?:-|–|to|through|&|and)\s*\d/i.test(n);
     const said = (n.match(/vol(?:ume)?\.?\s*(\d{1,2})\b/i) || [])[1] || null;
     const vol = v => range ? null : v ? String(+v) : said ? String(+said) : null;
+    // supplemental transcripts: "3SCT", "SCT 3", "Third Supplemental CT", "Supplemental Clerk's Transcript 3"
+    const dated = /^[^A-Za-z]*\d{4}-\d\d-\d\d/.test(n);
+    const st = n.match(/(?<![A-Z])([SA])([CR])Ts?(?![A-Za-z])/) || n.match(/(?:^|[^A-Za-z])(s)([cr])ts?(?![A-Za-z])/);
+    // "Aug" alone may be the month, so it counts only right next to RT or CT
+    const sw = !st && (n.match(/supp(?:l(?:emental)?)?(?![a-z])/i) || n.match(/augment(?:ed|ation)?(?![a-z])/i) || n.match(/aug(?=\.?\s*[CR]T)/i));
+    const of = sw && (n.match(/([CR])Ts?(?![A-Za-z])/) || n.match(/\b(c)lerk/i) || n.match(/\b(r)eporter/i));
+    if (st || of) {
+      const at = (st || sw).index, pre = n.slice(0, at + (st ? st[0].search(/[a-z]/i) : 0)), post = n.slice(pre.length);
+      const b = !dated && pre.match(/(?:^|[^\d-])(\d{1,2})(?:st|nd|rd|d|th)?\s*-?\s*$/i), w = pre.match(new RegExp('\\b(' + ORDWORD.join('|') + ')\\s*$', 'i'));
+      const p = post.match(/^(?:[SA][CR]Ts?|(?:supp|aug)[a-z]*?\.?\s*(?:[CR]Ts?(?![A-Za-z])|(?:clerk|reporter)\S*(?:\s+transcripts?)?))[\s-]*(?:no\.?\s*)?(\d{1,2})(?!\d|\s+\d|\s*(?:-|–|to|through|&|and)\s*\d)/i);
+      return { rec: (st ? st[1] : sw[0][0]).toUpperCase() + (st ? st[2] : of[1]).toUpperCase() + 'T', vol: range ? null : b ? String(+b[1]) : w ? String(ORDWORD.indexOf(w[1].toLowerCase()) + 1) : said ? String(+said) : p ? String(+p[1]) : null };
+    }
     let m = bare.match(/(?:^|[^A-Za-z0-9])(?:(?<![\d-])(\d{1,2})\s*-?\s*)?(SER|FER|ER|ART|ACT|RT|CT)s?(?![A-Za-z])/);
     if (m) return { rec: m[2], vol: vol(/^[^A-Za-z]*\d{4}-\d\d-\d\d/.test(n) ? null : m[1]) };
     // "SmithRT", "CombinedRT", and lower-case "rt" standing alone
@@ -699,7 +722,9 @@ const CC = (() => {
   // The name says nothing: look for the title on the first pages.
   function recFromText(pageData) {
     const t = pageData.slice(0, 4).map(p => p.raw).join('\n').replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
-    const aug = /AUGMENTED/.test(t) || /Augmented (?:Reporter|Clerk)/.test(t);
+    const sup = t.match(SUPCOVER);
+    if (sup && /SUPPLEMENTAL/i.test(sup[0]) && /TRANSCRIPT/i.test(t)) return { rec: /^c/i.test(sup[2] || sup[3]) ? 'SCT' : 'SRT', vol: null };
+    const aug = /AUGMENT(?:ED|ATION)/.test(t) || /Augmented (?:Reporter|Clerk)/.test(t);
     if (/REPORTER'?S'? TRANSCRIPT|Reporter'?s'? Transcript (?:on Appeal|of)/.test(t)) return { rec: aug ? 'ART' : 'RT', vol: null };
     if (/CLERK'?S'? TRANSCRIPT|Clerk'?s'? Transcript on Appeal/.test(t)) return { rec: aug ? 'ACT' : 'CT', vol: null };
     return null;
@@ -717,13 +742,16 @@ const CC = (() => {
     return recordFrom(name, pages, stamp || nm.rec || 'ER', nm.vol || null);
   }
   const STAMP_ANY = /(?:^|\n)\s*(?:\d{1,2}-)?(SER|FER|ER)-\d+\s*(?:\n|$)/;
+  // A file named "3SCT" that was set to plain CT when the panel offered nothing closer
+  const outdated = (nm, set) => !!nm && /^[SA][CR]T$/.test(nm.rec || '') && set.rec === nm.rec.slice(1);
+  const recFor = (name, pd, set) => { const nm = recFromName(name) || recFromText(pd); return (set.rec && !outdated(nm, set) ? set.rec : nm && nm.rec) || null; };
   // PDF: pageData = [{raw, items:[{s,e,...}], index}] from pdf.js; ER number read from each page's stamp.
   // set: what the person told the panel about this file, { rec, marks: [[pdfPage, printedPage], ...] }
   function parseRecordPdf(name, pageData, set) {
     set = set || {};
     const marks = (set.marks || []).slice().sort((a, b) => a[0] - b[0]);
     const nm = recFromName(name) || recFromText(pageData) || {};
-    if (set.rec) { if (set.rec !== nm.rec) nm.vol = null; nm.rec = set.rec; }
+    if (set.rec && !outdated(nm, set)) { if (set.rec !== nm.rec) nm.vol = null; nm.rec = set.rec; }
     // ER-style stamps ("ER-223") if the file has them, otherwise the transcript's printed page numbers
     const stamped = pageData.filter(p => /(?:^|[^\w-])(?:\d{1,2}-)?(?:SER|FER|ER)-\d{1,5}\b/.test(withLayer(p))).length;
     const useStamps = !marks.length && stamped >= Math.max(2, pageData.length * 0.5);
@@ -731,11 +759,13 @@ const CC = (() => {
     if (useStamps) { const m = pageData.map(p => withLayer(p).match(/(?:^|[^\w-])(?:\d{1,2}-)?(SER|FER|ER)-\d{1,5}\b/)).find(Boolean); rec = rec || (m && m[1]) || 'ER'; }
     if (!rec) return null;
     pageData.forEach(p => { p.how = null; p.vol = null; });
-    let nums;
+    let nums, counted = 0;
     if (useStamps) nums = stampPages(pageData.map(withLayer), rec);
     else {
       findVolumes(pageData, nm.vol);
+      if (/^[SA][CR]T$/.test(rec)) findSupps(pageData, nm.vol);
       nums = printedPages(pageData, marks);
+      if (/^[SA][CR]T$/.test(rec) && !nm.vol) counted = countParts(pageData, nums);
     }
     // pages still unplaced between two placed ones: use the page's own label if it fits there, or the only number left
     if (!useStamps) for (let i = 0; i < nums.length; i++) {
@@ -766,7 +796,7 @@ const CC = (() => {
     });
     const r = recordFrom(name, pages, rec, nm.vol || null);
     if (!r) return null;
-    r.all = pageData; r.dups = dups; r.restart = dups > Math.max(5, pageData.length * 0.02); r.byVol = byVol; r.blocks = pageData.filter(p => p.through); r.total = pageData.length; r.stamped = useStamps;
+    r.all = pageData; r.dups = dups; r.restart = dups > Math.max(5, pageData.length * 0.02); r.byVol = byVol; r.blocks = pageData.filter(p => p.through); r.total = pageData.length; r.stamped = useStamps; r.counted = counted;
     r.manual = pageData.some(p => p.how === 'set');
     r.noText = pageData.filter(p => p.raw.trim().length < 20).length > pageData.length / 2;
     r.unplaced = nums.filter(n => n == null).length;
@@ -795,6 +825,31 @@ const CC = (() => {
     if (m) return (m[1] === 'twenty' ? 20 : 30) + Math.max(0, WORDNUM.indexOf(m[2]));
     if (s === 'thirty') return 30;
     return /^[ivxl]+$/.test(s) ? roman(s) : null;
+  }
+  // Supplemental transcripts go by number ("THIRD SUPPLEMENTAL CLERK'S TRANSCRIPT"), whatever volume each one says it is.
+  function findSupps(pd, fileVol) {
+    if (fileVol) { pd.forEach(p => { p.vol = fileVol; }); return; }
+    const nums = pd.map(p => { const t = p.raw.replace(/[’‘]/g, "'").replace(/\s+/g, ' '), m = /TRANSCRIPT/i.test(t) && t.match(SUPCOVER); return m && m[1] ? ORDWORD.indexOf(m[1].toLowerCase()) + 1 || parseInt(m[1], 10) || null : null; });
+    if (!nums.some(Boolean)) return;
+    let v = null;
+    pd.forEach((p, i) => { p.cover = !!nums[i] && String(nums[i]) !== v; if (nums[i]) v = String(nums[i]); p.vol = v; });
+  }
+  // Several transcripts in one file, each starting again at page 1 and each calling itself "Volume 1" (or giving
+  // no number): count them in file order. Returns how many there are, or 0 if their own numbers can be used.
+  function countParts(pd, nums) {
+    const cuts = []; let prev = null, pi = 0, sound = true;
+    nums.forEach((n, i) => {
+      if (n == null) return;
+      if (prev != null && n <= 5 && n < prev && nums.slice(i + 1, i + 4).some(x => x > n && x <= n + 3)) {
+        let s = i; while (s - 1 > pi && nums[s - 1] == null) s--;
+        cuts.push(s);
+        if (!(+pd[i].vol > +pd[pi].vol)) sound = false;
+      }
+      prev = n; pi = i;
+    });
+    if (!cuts.length || sound) return 0;
+    let k = 1; pd.forEach((p, i) => { if (cuts.includes(i)) k++; p.vol = String(k); });
+    return k;
   }
   function findVolumes(pd, fileVol) {
     const hv = pd.map(headVol);
@@ -826,7 +881,7 @@ const CC = (() => {
     const gutter = new Set(); { let off = 0, want = 1; const g = []; p.raw.split('\n').forEach(l => { const m = l.match(/^[\s·]*(\d{1,2})(?=[\s·]|$)/); if (m && +m[1] === want) { g.push(off + m[0].length - m[1].length); want++; } off += l.length + 1; }); if (want > 6) g.forEach(x => gutter.add(x)); }
     const scan = (raw, at) => {
       // plain numbers, "1,175", and numbers a scan misread ("l175", "3O2")
-      for (const m of raw.matchAll(/(?<![A-Za-z0-9.,:\/§$#])(?:(?:RT|CT|page|p)[ -]?)?((?:\d{1,2},\d{3})|[\dlIO|]{1,7})(?![A-Za-z0-9:\/]|[.,]\d)/g)) {
+      for (const m of raw.matchAll(/(?<![A-Za-z0-9.,:\/§$#])(?:(?:[SA]?[RC]T|page|p)[ -]?)?((?:\d{1,2},\d{3})|[\dlIO|]{1,7})(?![A-Za-z0-9:\/]|[.,]\d)/g)) {
         if (!/\d/.test(m[1])) continue;
         if (raw === p.raw && gutter.has(m.index)) continue;
         const n = +m[1].replace(/,/g, '').replace(/[lI|]/g, '1').replace(/O/g, '0');
@@ -1086,6 +1141,6 @@ const CC = (() => {
     return out;
   }
 
-  return { pageAt, pageList, layerText, edgeText, recFromText, recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
+  return { pageAt, pageList, layerText, edgeText, recFromText, recFor, recFromName, printedPages, recLabel, statKey, parseStatute, subRange, defaultCode, recordIndex, pdfPageText, recordMatchText, parseRecordText, parseRecordPdf, stampPages, locateRecordQuotes, recordMarks, recPage, recordView, readDocx, briefBlocks, findCites, parseSource, pageWalk, levelFor, locateQuotes, fragments, cleanForMatch, cleanMap, marksIn, notePages, noteNum, caseKey, repKey, parsePin, citeInName };
 })();
 if (typeof module !== 'undefined') module.exports = CC;

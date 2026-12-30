@@ -58,7 +58,7 @@ function busy(msg) {
 /* PDFs the panel could not use on its own, and what the person told it about them */
 const fileSet = name => { try { return JSON.parse(localStorage.getItem(KEY + 'file:' + name) || 'null') || {}; } catch (e) { return (st.fileSets || {})[name] || {}; } };
 function saveFileSet(name, v) { (st.fileSets = st.fileSets || {})[name] = v; try { localStorage.setItem(KEY + 'file:' + name, JSON.stringify(v)); } catch (e) {} }
-const RECS = [['RT', 'RT'], ['CT', 'CT'], ['ART', 'ART'], ['ACT', 'ACT'], ['ER', 'ER'], ['SER', 'SER']];
+const RECS = [['RT', 'RT'], ['CT', 'CT'], ['ART', 'ART'], ['ACT', 'ACT'], ['SCT', 'SCT'], ['SRT', 'SRT'], ['ER', 'ER'], ['SER', 'SER']];
 function needHTML() {
   if (!st.need.length) return '';
   const one = (q, k) => `<div class="need" data-k="${k}"><b>${esc(q.name)}</b><br>${esc(q.why)}
@@ -105,7 +105,7 @@ async function addRecord(f) {
 function finishRecord(name, pd, pdf) {
   const set = fileSet(name), r = CC.parseRecordPdf(name, pd, set);
   if (r) { r.pdf = pdf; return r; }
-  const rec = set.rec || (CC.recFromName(name) || CC.recFromText(pd) || {}).rec || null;
+  const rec = CC.recFor(name, pd, set);
   const scan = pd.filter(p => p.raw.trim().length < 20).length > pd.length / 2;
   const why = !rec ? 'Its name does not say which part of the record it is.' : scan ? 'This is a scan with no readable text. In Acrobat, run Scan & OCR and add it again, or set the numbering here (quotes will not be checked).' : 'The panel could not read its page numbers, so it does not know which page is which.';
   return { need: { name, pd, pdf, rec, why } };
@@ -180,7 +180,9 @@ function srcFor(c) {
   return null;
 }
 // record pages: same set (ER, SER, RT, CT, ART, ACT), the cited volume's file first
-const setsFor = c => st.records.filter(r => r.rec === (c.rec || 'ER'));
+// supplemental and augmented transcripts usually each start at page 1, so page 33 of the first is never a stand-in for page 33 of the third
+const isSupp = c => /^[SA][CR]T$/.test(c.rec || '');
+const setsFor = c => st.records.filter(r => r.rec === (c.rec || 'ER') && !(isSupp(c) && c.vol && r.vol && r.vol !== c.vol));
 function recPageFor(c, n) {
   const sets = setsFor(c), pref = c.vol ? sets.filter(r => r.vol === c.vol) : [], order = [...pref, ...sets];
   if (c.vol) for (const r of order) { const p = r.byVol && r.byVol[c.vol] && r.byVol[c.vol][n]; if (p) return { r, p }; }
@@ -344,8 +346,8 @@ function renderSource() {
   st.curSrc = s;
   const doc = c.type === 'record' && c.pin ? recDoc(c, c.pin.page) : null;
   const ss = c.type === 'statute' ? statFor(c) : null;
-  const recName = { RT: "Reporter's Transcript", CT: "Clerk's Transcript", ART: "Augmented Reporter's Transcript", ACT: "Augmented Clerk's Transcript", SER: 'Supplemental Excerpts of Record', ER: 'Excerpts of Record' };
-  const name = (s && s.caseName) || c.name || (c.type === 'record' ? (doc ? doc.title : (recName[c.rec] || 'Record') + (c.vol ? `, Volume ${c.vol}` : '')) : c.type === 'statute' ? (ss ? ss.title : c.text) : 'Citation');
+  const recName = { RT: "Reporter's Transcript", CT: "Clerk's Transcript", ART: "Augmented Reporter's Transcript", ACT: "Augmented Clerk's Transcript", SCT: "Supplemental Clerk's Transcript", SRT: "Supplemental Reporter's Transcript", SER: 'Supplemental Excerpts of Record', ER: 'Excerpts of Record' };
+  const name = (s && s.caseName) || c.name || (c.type === 'record' ? (doc ? doc.title : (recName[c.rec] || 'Record') + (c.vol ? (isSupp(c) ? ` ${c.vol}` : `, Volume ${c.vol}`) : '')) : c.type === 'statute' ? (ss ? ss.title : c.text) : 'Citation');
   let h = `<div class="card"><h2>${esc(name)}</h2><p class="citeline">${esc(c.text)}${c.fn ? ` <span class="note">(brief n.${c.fn})</span>` : ''}</p>`;
   if (s) h += `<p class="file">${esc(s.file.replace(/^[0-9a-f]{8}-/, ''))}</p>`;
   else if (doc) h += `<p class="file">${esc(recLab(c, doc.start))}${doc.end > doc.start ? '–' + doc.end : ''} · filed ${esc(doc.date)} · Dkt. ${esc(doc.dkt)}</p>`;
@@ -468,11 +470,13 @@ function renumber() {
 }
 function recordView(c) {
   const sets = setsFor(c);
-  const what = { RT: "reporter's transcript", CT: "clerk's transcript", ART: "augmented reporter's transcript", ACT: "augmented clerk's transcript", SER: 'supplemental excerpts', ER: 'excerpts of record' }[c.rec] || 'record';
+  const what = { RT: "reporter's transcript", CT: "clerk's transcript", ART: "augmented reporter's transcript", ACT: "augmented clerk's transcript", SCT: "supplemental clerk's transcript", SRT: "supplemental reporter's transcript", SER: 'supplemental excerpts', ER: 'excerpts of record' }[c.rec] || 'record';
   const needs = st.need.some(q => !q.rec || q.rec === c.rec) ? needHTML() : '';
   if (!sets.length && st.loading) return `<div class="alert"><b>Still reading files.</b> This cite will open as soon as the ${what} is ready.<br><span id="loadmsg">Reading ${esc(st.loading)}</span></div>`;
   const notRead = st.skipped.length ? `<p class="note">Not read: ${st.skipped.map(esc).join(', ')}</p>` : '';
   if (!sets.length && st.need.some(q => q.rec === c.rec)) return needs + notRead;
+  const others = isSupp(c) ? st.records.filter(r => r.rec === c.rec) : [];
+  if (!sets.length && isSupp(c)) return needs + `<div class="alert"><b>${c.vol ? `${c.vol}${c.rec} is not loaded.` : `No ${what} loaded.`}</b> Add it as its own PDF, named like ${c.vol || '3'}${c.rec}.pdf, and ${esc(c.text)} will open to that page.${others.length ? ` Loaded so far: ${others.map(r => esc(r.file)).join(', ')}.` : ''}</div>${notRead}`;
   if (!sets.length) return needs + `<div class="alert">No ${what} loaded. Add it as a PDF${/ER$/.test(c.rec) ? '' : `, named like ${c.vol ? c.vol : '2'}${c.rec}.pdf, or one file with all volumes named ${c.rec}.pdf`}, and ${esc(c.text)} will open to that page.</div>${notRead}`;
   const ranges = c.pin.ranges && c.pin.ranges.length ? c.pin.ranges : [[c.pin.page, c.pin.end]];
   const inPin = p => ranges.some(([a, b]) => p >= a && p <= b);
@@ -483,8 +487,11 @@ function recordView(c) {
   if (missing.length) h += `<div class="alert"><b>${missing.map(p => esc(recLab(c, p))).join(', ')} ${missing.length > 1 ? 'are' : 'is'} not in the loaded files.</b> Loaded: ${sets.map(r => esc(CC.recLabel(r.rec, r.vol, r.lo)) + '–' + r.hi + (r.gaps && r.gaps.length && r.gaps.length < 9 ? ' (no page numbered ' + r.gaps.map(([a, b]) => a === b ? a : a + '–' + b).join(', ') + ')' : '')).join(', ')}.</div>`;
   if (c.vol && sets.length && !sets.some(r => r.vol === c.vol || (r.byVol && r.byVol[c.vol])) && sets.some(r => r.vol)) h += `<div class="alert">No file for volume ${esc(c.vol)} is loaded. Pages were looked up in the other volumes.</div>`;
   const hits = []; ranges.forEach(([a, b]) => { for (let n = a; n <= b && hits.length < 200; n++) { const g = recPageFor(c, n); if (g) hits.push({ n, ...g }); } });
+  if (isSupp(c) && !c.vol && sets.filter(r => r.pages[c.pin.page]).length > 1) h += `<div class="alert"><b>More than one ${what} has a page ${c.pin.page}.</b> The cite does not say which one. This is ${esc((recPageFor(c, c.pin.page) || { r: sets[0] }).r.file)}.</div>`;
+  const cnt = c.vol && isSupp(c) && hits.find(x => x.r.counted && x.p.vol === c.vol);
+  if (cnt) h += `<p class="note">${esc(cnt.r.file)} holds ${cnt.r.counted} transcripts whose covers do not number them apart. This is number ${esc(c.vol)} counting from the front of the file. Check its cover.</p>`;
   const wrongVol = c.vol && hits.find(x => x.p.vol && x.p.vol !== c.vol);
-  if (wrongVol) h += `<div class="alert"><b>Page ${wrongVol.n} is in Volume ${esc(wrongVol.p.vol)}, not Volume ${esc(c.vol)}.</b> Check the volume number in the cite.</div>`;
+  if (wrongVol) h += `<div class="alert"><b>Page ${wrongVol.n} ${isSupp(c) ? `shown here is from ${esc(wrongVol.p.vol)}${c.rec}, not ${esc(c.vol)}${c.rec}` : `is in Volume ${esc(wrongVol.p.vol)}, not Volume ${esc(c.vol)}`}.</b> Check the ${isSupp(c) ? '' : 'volume '}number in the cite.</div>`;
   const blk = hits.find(x => x.block);
   if (blk) h += `<div class="alert">There is no separate page ${blk.n}. The transcript puts one page in place of ${blk.p.num}–${blk.p.through}, shown here.</div>`;
   const dupSet = sets.find(r => r.restart);
